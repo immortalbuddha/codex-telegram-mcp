@@ -166,6 +166,40 @@ class QueueTests(Base):
         self.assertIn("не забудь", self.said()[-1])
 
 
+class SharedWindowTests(Base):
+    """Первое окно закрыли, второе ведёт claude2. Кнопка claude не должна заводить ему вторую тему."""
+    async def test_claude_button_uses_agent_of_the_window(self):
+        first = Obj(**{**vars(self.window), "pid": 1, "sid": "old"})
+        self.windows.return_value = [first, self.window]
+        self.make().topics.on = True
+        self.bot.create_forum_topic.side_effect = [Obj(message_thread_id=i) for i in (100, 101, 102)]
+        await self.panel.sync_windows()
+        topic = self.panel.topics.agents["claude2"]
+        await self.panel.update(msg("/to claude2 долгая задача"))
+        self.windows.return_value = [self.window]
+        async def sync():
+            self.panel.next_sync = 0
+            await self.panel.sync_windows()
+        await sync()
+        for action in (click("use:claude"), click("window:first"), msg("/claude"), msg("/claude ещё")):
+            await self.panel.update(action)
+            await sync()
+            self.assertIsNone(self.panel.claudes["claude"].window)
+            self.assertEqual(self.panel.selected, "claude2")
+        self.assertEqual([j.text for j in self.panel.states["claude2"].queue], ["ещё"])
+        await self.done("claude2")
+        await sync()
+        await self.tick()
+        self.assertEqual(self.panel.topics.agents["claude2"], topic)
+        self.assertEqual(self.sent(), ["долгая задача", "ещё"])
+        self.assertEqual(self.bot.create_forum_topic.await_count, 3)
+
+    async def test_free_window_is_still_connected(self):
+        self.make()
+        await self.panel.update(click("use:claude"))
+        self.assertIs(self.panel.claudes["claude"].window, self.window)
+
+
 class WaitingTests(Base):
     async def test_alert_once_per_question(self):
         self.make()

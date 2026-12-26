@@ -647,6 +647,17 @@ class Panel:
     async def say(self, text, *, claude=False, label=""):
         await tg.deliver(self.bot, self.owner, text, claude=claude, label=label)
 
+    def claude_name(self, sid=""):
+        """Имя агента для кнопки claude. Окно может уже вести claude2, а второй агент завёл бы ему лишнюю тему."""
+        main = self.claudes["claude"]
+        if not sid and (main.window or main.state.turn):
+            return "claude"
+        taken = {a.window.sid: n for n, a in self.claudes.items() if n != "claude" and self.live(n) and a.window}
+        if sid:
+            return taken.get(sid, "claude")
+        opened = [w.sid for w in windows()]
+        return taken.get(opened[0], "claude") if len(opened) == 1 else "claude"
+
     async def connect_claude(self, sid="", *, name="claude"):
         agent = self.claudes[name]
         if agent.state.turn:
@@ -944,8 +955,10 @@ class Panel:
             return
         elif action == "window" or (action == "use" and name == "claude"):
             await self.bot.answer_callback_query(query.id)
-            if await self.connect_claude(value if action == "window" else ""):
-                self.selected = "claude"
+            sid = value if action == "window" else ""
+            name = self.claude_name(sid)
+            if await self.connect_claude(sid, name=name):
+                self.selected = name
                 await self.dashboard(edit=query.message.message_id)
             return
         elif action == "drop" and await self.drop(value, query.message.message_id):
@@ -1070,6 +1083,8 @@ class Panel:
         elif command.startswith("/"):
             await self.dashboard(help_text=True)
             return True
+        if name == "claude":
+            name = self.claude_name()
         if name not in self.states:
             await self.say("Не нашёл агента. Список доступен по /status.")
         elif self.offline and name in self.chats:
@@ -1077,7 +1092,7 @@ class Panel:
         elif command == "/stop":
             await self.stop(name)
         elif task == "" and not tg.attached(msg):
-            if name == "claude" and not await self.connect_claude():
+            if self.live(name) and not await self.connect_claude(name=name):
                 return True
             self.selected = name
             await self.dashboard(name)
