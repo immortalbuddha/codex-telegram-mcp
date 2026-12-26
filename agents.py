@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import time
 from contextlib import suppress
+from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
 
@@ -16,13 +17,33 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 import telegram_bridge as tg
 import agent_icons
+import autostart
 from agent_icons import TOPIC, TRANSIENT
 from guest_access import Guests
-from claude_live import LiveClaude, windows
+from claude_live import Busy, LiveClaude, windows
 from topics import Topics
 
 SESSIONS = Path.home() / ".codex/sessions"
 MAX_AGENTS = 8
+MAX_QUEUE = 10
+WAITING = {
+    "permission prompt": "Claude просит разрешение",
+    "input needed": "Claude задал вопрос",
+    "sandbox request": "Claude просит доступ за пределы песочницы",
+    "worker request": "Помощник Claude просит разрешение",
+}
+NO_CODEX = "Codex закрыт. Открой его окно на ПК или работай с Claude через /claude."
+
+
+@dataclass
+class Job:
+    """Задача для Claude. sid привязывает её к диалогу открытого окна."""
+    text: str
+    blocks: list = field(default_factory=list)
+    file: bool = False
+    sid: str = ""
+    key: str = ""  # Есть только у задач из очереди.
+    message: int = 0
 
 
 def history_usage(path, thread, turn=None):
@@ -115,6 +136,7 @@ class Progress:
         self.total = self.base = self.cached = None
         self.title = self.step = self.plan = self.note = self.nonce = ""
         self.status = "Готов"
+        self.queue = []
 
     def start(self, turn, when, title=""):
         if self.turn == turn:
@@ -175,6 +197,8 @@ class Progress:
             if self.title:
                 lines.append("Задача · " + self.title)
             lines.extend(filter(None, [self.plan, self.note, self.step]))
+        if self.queue:
+            lines.append(f"В очереди · {len(self.queue)}")
         if self.total is not None:
             tokens = f"Всего в диалоге · {self.total:,} токенов"
             if self.cached:
@@ -197,6 +221,8 @@ class Progress:
                 icon = step_icon(line)
             elif line.startswith(("Всего в диалоге", "Токены ·")):
                 icon = "tokens"
+            elif line.startswith("В очереди ·"):
+                icon = "wait"
             elif line.startswith("Задача ·") or line == self.plan:
                 icon = "plan"
             parts.extend([(None, claude, "\n"), (icon, claude, line)])
@@ -330,16 +356,32 @@ HELP = """Выбери агента кнопкой и напиши задачу.
 /access покажет гостей и их права: сеть, запись, папки и лимит задач. Для доверенного друга используй /grant ID, для отзыва доступа /revoke ID. Свой номер друг узнает через /id.
 /to имя текст отправит задачу по имени.
 /stop имя остановит задачу. Для окна Claude на ПК остановится только передача ответа. Саму задачу прерви клавишей Esc на ПК.
+Если Claude занят, сообщение встанет в очередь. /stop её очистит.
 /new откроет ещё один диалог Codex.
 /topics on заведёт отдельную тему для каждого окна Codex и Claude. /delete внутри темы удалит её, /topics покажет все темы.
 /cli вернёт тебя в окно на компьютере.
+/autostart on запускает бота вместе с Windows, тогда Claude доступен и без Codex.
 /off отключит бота и остановит запущенные им процессы Claude.
 
 Пересылки идут как цитаты. Фото, PDF и текстовые файлы понимают оба агента, голосовые и остальные файлы отправляй в Codex."""
 
 
+class Carry:
+    """Агенты Claude между двумя подключениями. Закрытое окно Codex не должно прерывать их задачи."""
+    def __init__(self, panel):
+        self.claudes = panel.claudes
+        self.states = {name: panel.states[name] for name in panel.claudes}
+        self.selected, self.watch = panel.selected, panel.watch
+        self.events = panel.main.codex.events
+        self.busy = any(s.turn or s.queue for s in self.states.values())
+
+    async def close(self):
+        for agent in self.claudes.values():
+            await agent.stop()
+
+
 class Panel:
-    def __init__(self, chat, launched):
+    def __init__(self, chat, launched, carry=None):
         self.main = chat
         self.bot, self.owner, self.launched = chat.bot, chat.owner, launched
         self.guests = Guests(chat)
@@ -348,7 +390,8 @@ class Panel:
         self.skipped = set()
         self.selected = "codex"
         self.watch = None
-        self.next_refresh = 0
+        self.next_refresh = self.next_tick = 0
+        self.offline = isinstance(chat.codex, tg.NoCodex)
         self.chats = {"codex": chat}
         self.states, self.claudes = {}, {}
         chat.agent = "codex"
@@ -357,7 +400,33 @@ class Panel:
         live = self.states["claude"] = Progress("claude", "Claude Code · ПК", cwd)
         live.status = "Нажми «claude» для подключения"
         self.claudes["claude"] = LiveClaude(live, chat.codex.events)
+        if self.offline:
+            self.states["codex"].status = "Окно закрыто"
+            self.selected = "claude"
+        if carry:
+            self.adopt(carry)
         self.sync_main()
+
+    def adopt(self, carry):
+        self.claudes, self.watch = carry.claudes, carry.watch
+        self.states.update(carry.states)
+        self.selected = carry.selected if carry.selected in self.states else "codex"
+        events = self.main.codex.events
+        while not carry.events.empty():  # Ответ мог прийти, пока бот переподключался.
+            if (event := carry.events.get_nowait()) and "claude" in event:
+                events.put_nowait(event)
+        for agent in self.claudes.values():
+            agent.events = events
+
+    def handoff(self):
+        carry = Carry(self)
+        self.claudes = {}
+        return carry
+
+    def busy(self):
+        return (any(s.turn or s.queue for s in self.states.values())
+                or any(c.turn or c.buttons or c.question for c in self.chats.values())
+                or any(d.turn for d in self.guests.dialogs.values()))
 
     def sync_main(self):
         self.sync_state("codex")
@@ -452,6 +521,8 @@ class Panel:
         for name in [n for n in self.claudes if self.live(n)]:
             agent = self.claudes[name]
             window = opened.pop(agent.window.pid, None) if agent.window else None
+            if agent.state.queue and not window:
+                await self.lose(name)
             if agent.state.turn:  # Ожидание ответа само заметит закрытое окно.
                 continue
             if window:
@@ -474,6 +545,8 @@ class Panel:
     async def sync_topics(self):
         for name, state in list(self.states.items()):
             if name in self.chats:
+                if self.offline:
+                    continue
                 engine, key = "Codex", self.chats[name].codex.thread
             elif self.live(name):
                 window = self.claudes[name].window
@@ -499,7 +572,8 @@ class Panel:
             return await self.say("Темы включены. У каждого окна Codex и Claude теперь своя тема. "
                                   "Пиши в неё, и задачу получит это окно.")
         if arg == "off":
-            for name in [n for n, agent in self.claudes.items() if n != "claude" and self.live(n) and not agent.state.turn]:
+            for name in [n for n, agent in self.claudes.items() if n != "claude" and self.live(n)
+                         and not agent.state.turn and not agent.state.queue]:
                 self.forget(name)
             await self.topics.disable()
             TOPIC.set(None)
@@ -573,7 +647,7 @@ class Panel:
     async def say(self, text, *, claude=False, label=""):
         await tg.deliver(self.bot, self.owner, text, claude=claude, label=label)
 
-    async def connect_claude(self, sid="", *, sending=False, name="claude"):
+    async def connect_claude(self, sid="", *, name="claude"):
         agent = self.claudes[name]
         if agent.state.turn:
             return True
@@ -587,7 +661,7 @@ class Panel:
                 return False
         elif not choices:
             try:
-                window = await agent.launch(self.states["codex"].cwd)
+                window = await agent.launch(self.states["claude" if self.offline else "codex"].cwd)
             except OSError:
                 await self.say("Не удалось открыть Claude Code. Проверь установку и папку проекта на ПК.", claude=True)
                 return False
@@ -606,10 +680,136 @@ class Panel:
             await self.say("В этом окне Claude недоступен приём сообщений. Проверь /status в Claude Code.", claude=True)
             return False
         agent.bind(window)
-        if sending and window.status != "idle":
-            await self.say("Claude занят на ПК. Дождись завершения задачи и отправь сообщение снова.", claude=True)
-            return False
         return True
+
+    def tag(self, name):
+        return "" if name == "claude" else f"[{name}] "
+
+    async def enqueue(self, name, job):
+        state, agent = self.states[name], self.claudes[name]
+        if len(state.queue) >= MAX_QUEUE:
+            return await self.say(f"В очереди уже {MAX_QUEUE} сообщений. Дождись, пока Claude их разберёт.",
+                                  claude=True, label=self.tag(name))
+        job.key = secrets.token_hex(8)
+        state.queue.append(job)
+        text = f"{self.tag(name)}Claude занят. Поставил в очередь, номер {len(state.queue)}. Отправлю, когда он освободится."
+        if self.live(name) and not state.turn and agent.window.status == "waiting":
+            text += " Сейчас он ждёт твоего ответа на ПК."
+        sent = await agent_icons.send(self.bot, self.owner, [("wait", True, text)], InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Убрать из очереди", callback_data="drop:" + job.key)]]))
+        job.message = sent.message_id
+
+    async def unbutton(self, *jobs):
+        for job in jobs:
+            if job.message:
+                with suppress(TelegramBadRequest, *TRANSIENT):
+                    await self.bot.edit_message_reply_markup(chat_id=self.owner, message_id=job.message, reply_markup=None)
+
+    async def drop(self, key, message):
+        """Кнопка «Убрать из очереди»."""
+        for state in self.states.values():
+            for job in state.queue:
+                if job.key == key:
+                    state.queue.remove(job)
+                    await agent_icons.send(self.bot, self.owner,
+                                           [("stop", True, f"Убрал из очереди · {brief(job.text)}")], edit=message)
+                    return True
+        return False
+
+    async def lose(self, name):
+        jobs = self.states[name].queue[:]
+        self.states[name].queue.clear()
+        TOPIC.set(self.topics.agents.get(name))
+        await self.say("Окно Claude закрылось или в нём начали новый диалог. Не отправил из очереди:\n"
+                       + "\n".join("• " + brief(job.text) for job in jobs), claude=True, label=self.tag(name))
+        await self.unbutton(*jobs)
+        TOPIC.set(None)
+
+    async def begin(self, name, job):
+        """Отдаёт задачу Claude. Возвращает False, если она осталась в очереди."""
+        agent, state, live = self.claudes[name], self.states[name], self.live(name)
+        about = f"\nЗадача из очереди · {brief(job.text)}" if job.key else ""
+        if not tg.allowed_folder(state.cwd) or not state.cwd.is_dir():
+            await self.say("Папка агента недоступна. Проверь её на ПК." + about, claude=True)
+            return True
+        try:
+            if job.blocks:
+                await agent.start(job.text, job.blocks)
+            else:
+                await agent.start(job.text)
+        except Busy:  # Окно заняли между проверкой и отправкой.
+            if job.key:
+                state.queue.insert(0, job)
+            else:
+                await self.enqueue(name, job)
+            return False
+        except (OSError, ValueError, KeyError):
+            if live:
+                await self.say("Не удалось передать задачу в окно Claude. Проверь окно и нажми «claude» ещё раз." + about, claude=True)
+            else:
+                await self.say(f"[{name}] Не удалось запустить Claude Code. Проверь установку на компьютере." + about, claude=True)
+        else:
+            if live:
+                hint = " Если Claude попросит доступ к файлу, подтверди на ПК." if job.file else ""
+                await self.say(f"Передал задачу в окно на ПК · {state.cwd.name}.{hint}{about}", claude=True)
+            else:
+                await self.say(f"[{name}] Начал задачу в {state.cwd.name}.{about}", claude=True)
+        return True
+
+    async def tick(self):
+        """Раз в секунду отправляет очередь и сообщает, если Claude ждёт владельца на ПК."""
+        if time.monotonic() < self.next_tick:
+            return
+        self.next_tick = time.monotonic() + 1
+        names = []
+        for name, agent in self.claudes.items():
+            if agent.state.queue or (self.live(name) and agent.state.turn):
+                names.append(name)
+            elif self.live(name):
+                agent.waiting = ""
+        if not names:
+            return
+        opened = {w.sid: w for w in windows()}
+        for name in names:
+            TOPIC.set(self.topics.agents.get(name))
+            if self.live(name):
+                await self.alert(name, opened)
+            await self.pump(name, opened)
+        TOPIC.set(None)
+
+    async def alert(self, name, opened):
+        agent = self.claudes[name]
+        window = opened.get(agent.window.sid) if agent.window else None
+        if not window or window.status != "waiting":
+            agent.waiting, agent.alerted = "", None
+            return
+        if not agent.waiting:
+            agent.waiting_since = time.monotonic()
+        agent.waiting = window.waiting or "dialog open"
+        # Если владелец за компьютером, он успеет ответить сам.
+        if agent.alerted == window.since or time.monotonic() - agent.waiting_since < 3:
+            return
+        text = WAITING.get(agent.waiting, "В окне Claude открыт вопрос")
+        text = f"{self.tag(name)}{text} · {window.cwd.name}. Ответь в окне на ПК, отсюда это сделать нельзя."
+        if agent.state.queue:
+            text += f" Очередь ждёт · {len(agent.state.queue)}."
+        await agent_icons.send(self.bot, self.owner, [("ask", True, text)])
+        agent.alerted = window.since
+
+    async def pump(self, name, opened):
+        agent, state = self.claudes[name], self.states[name]
+        if not state.queue or state.turn:
+            return
+        job = state.queue[0]
+        if self.live(name):
+            window = opened.get(job.sid)
+            if not window or not agent.window or agent.window.sid != job.sid:
+                return await self.lose(name)
+            if window.status != "idle":
+                return
+        state.queue.pop(0)
+        if await self.begin(name, job):
+            await self.unbutton(job)
 
     async def create(self, args):
         parts = args.split(maxsplit=2)
@@ -631,6 +831,8 @@ class Panel:
             cwd = next((p for p in found if tg.allowed_folder(p) and p.is_dir()), None)
         if not cwd or not tg.allowed_folder(cwd) or not cwd.is_dir():
             return await self.say("Не нашёл такую папку. Открой в ней Codex или Claude на ПК, чтобы бот её запомнил.")
+        if engine == "codex" and self.offline:
+            return await self.say(NO_CODEX)
         if engine == "claude":
             self.add_claude(name, cwd)
         else:
@@ -660,22 +862,24 @@ class Panel:
 
     async def dashboard(self, name="", edit=None, help_text=False, automatic=False):
         now = time.time()
-        names = [name] if name else list(self.states)
-        parts = [("logo", False, f"Codex CLI открыт {elapsed(now - self.launched)}\nВыбран {self.selected}")]
+        shown = [key for key in self.states if not (self.offline and key == "codex")]
+        names = [name] if name else shown
+        head = "Codex закрыт, работаю с Claude" if self.offline else f"Codex CLI открыт {elapsed(now - self.launched)}"
+        parts = [("logo", False, f"{head}\nВыбран {self.selected}")]
         if help_text:
             parts.append((None, False, "\n\n" + HELP))
         choices, stops = [], []
         for key in names:
             s = self.states[key]
             chat = self.chats.get(key)
-            waiting = chat and (chat.question or chat.buttons)
+            waiting = (chat.question or chat.buttons) if chat else getattr(self.claudes[key], "waiting", "")
             parts.append((None, False, "\n\n"))
             parts.extend(s.decorated(now, waiting, len(names) > 5, key in self.claudes))
             if s.turn:
                 label = f"Не ждать ответ · {key}" if self.live(key) else f"Стоп · {key}"
                 stops.append(InlineKeyboardButton(text=label, callback_data=f"stop:{key}:{s.nonce}",
                              icon_custom_emoji_id=agent_icons.icon_id("stop", key in self.claudes)))
-        for key in self.states:
+        for key in shown:
             label = ("✓ " if key == self.selected else "") + key
             choices.append(InlineKeyboardButton(text=label, callback_data="use:" + key,
                            icon_custom_emoji_id=agent_icons.icon_id("logo", key in self.claudes)))
@@ -702,8 +906,15 @@ class Panel:
 
     async def stop(self, name):
         s = self.states[name]
+        jobs = s.queue[:]
+        s.queue.clear()  # Иначе после остановки сразу началась бы следующая задача.
+        if jobs:
+            await self.say(f"Очистил очередь · {len(jobs)}.", claude=True, label=self.tag(name))
+            await self.unbutton(*jobs)
         if not s.turn:
-            return await self.say(f"[{name}] Сейчас нет активной задачи.", claude=name in self.claudes)
+            if not jobs:
+                await self.say(f"[{name}] Сейчас нет активной задачи.", claude=name in self.claudes)
+            return
         if name in self.claudes:
             await self.claudes[name].stop()
             if self.live(name):
@@ -737,6 +948,8 @@ class Panel:
                 self.selected = "claude"
                 await self.dashboard(edit=query.message.message_id)
             return
+        elif action == "drop" and await self.drop(value, query.message.message_id):
+            return await self.bot.answer_callback_query(query.id, text="Убрал")
         elif action == "topic":
             return await self.topic_button(query, name, nonce)
         elif action in ("refresh", "help", "watch", "pause") or (name in self.states and action == "use"):
@@ -803,6 +1016,9 @@ class Panel:
         if command == "/off":
             await self.say("Отключаю Telegram. Диалоги Codex останутся на компьютере.")
             return False
+        if command == "/autostart":
+            await self.manage_autostart(arg.lower())
+            return True
         if command == "/model":
             live = self.claudes["claude"]
             models = {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5"}
@@ -817,6 +1033,9 @@ class Panel:
             parts = value.split(maxsplit=1)
             if parts and parts[0] in self.states and (len(parts) == 2 or parts[0] in ("codex", "claude")):
                 target, value = (parts + [""])[:2]
+            if target in self.chats and self.offline:
+                await self.say(NO_CODEX)
+                return True
             if target in self.chats:
                 await self.chats[target].effort(value)
                 return True
@@ -853,6 +1072,8 @@ class Panel:
             return True
         if name not in self.states:
             await self.say("Не нашёл агента. Список доступен по /status.")
+        elif self.offline and name in self.chats:
+            await self.say(NO_CODEX)
         elif command == "/stop":
             await self.stop(name)
         elif task == "" and not tg.attached(msg):
@@ -864,20 +1085,16 @@ class Panel:
             state = self.states[name]
             prompt = (msg.text or msg.caption or "") if task is None else task
             attached = tg.attached(msg)
-            if state.turn:
-                await self.say(f"[{name}] Ещё работаю. Дождись ответа или отправь /stop {name}.", claude=True)
-            elif msg.audio or msg.voice:
+            if msg.audio or msg.voice:
                 await self.say("Claude не понимает звук. Отправь запись в Codex или пришли задачу текстом.", claude=True)
             elif not prompt and not attached:
                 await self.say("Пришли текст, фото или документ.", claude=True)
             else:
+                agent = self.claudes[name]
                 if self.live(name):
-                    bound = self.claudes[name].window
-                    if not await self.connect_claude(bound.sid if bound else "", sending=True, name=name):
+                    bound = agent.window
+                    if not await self.connect_claude(bound.sid if bound else "", name=name):
                         return True
-                if not tg.allowed_folder(state.cwd) or not state.cwd.is_dir():
-                    await self.say("Папка агента недоступна. Проверь её на ПК.", claude=True)
-                    return True
                 blocks = []
                 if path := await tg.download(self.bot, msg):
                     if isinstance(self.claudes[name], LiveClaude):
@@ -888,23 +1105,12 @@ class Panel:
                         await self.say(f"[{name}] Пришли фото до 3,75 МБ, PDF или текст до 200 КБ. "
                                        "Остальные файлы отправляй в Codex.", claude=True)
                         return True
-                prompt = tg.quoted(msg, prompt) or "Посмотри вложение."
-                try:
-                    if blocks:
-                        await self.claudes[name].start(prompt, blocks)
-                    else:
-                        await self.claudes[name].start(prompt)
-                except (OSError, ValueError, KeyError):
-                    if self.live(name):
-                        await self.say("Не удалось передать задачу в окно Claude. Проверь окно и нажми «claude» ещё раз.", claude=True)
-                        return True
-                    await self.say(f"[{name}] Не удалось запустить Claude Code. Проверь установку на компьютере.", claude=True)
+                job = Job(tg.quoted(msg, prompt) or "Посмотри вложение.", blocks, bool(path),
+                          agent.window.sid if self.live(name) else "")
+                if state.turn or state.queue or (self.live(name) and agent.window.status != "idle"):
+                    await self.enqueue(name, job)
                 else:
-                    if self.live(name):
-                        hint = " Если Claude попросит доступ к файлу, подтверди на ПК." if path else ""
-                        await self.say(f"Передал задачу в окно на ПК · {state.cwd.name}.{hint}", claude=True)
-                    else:
-                        await self.say(f"[{name}] Начал задачу в {state.cwd.name}.", claude=True)
+                    await self.begin(name, job)
         else:
             chat, state = self.chats[name], self.states[name]
             before = chat.turn
@@ -956,7 +1162,28 @@ class Panel:
                     chat.buttons.pop(key)
                     chat.answer(num, {"decision": "decline"})
 
+    async def manage_autostart(self, arg):
+        try:
+            if arg == "on":
+                autostart.enable()
+                text = ("Бот теперь запускается вместе с Windows и работает без Codex. "
+                        "Пока Codex закрыт, задачи принимает только Claude. /autostart off отключит.")
+            elif arg == "off":
+                autostart.disable()
+                text = "Автозапуск отключён. Теперь бот работает, только пока открыт Codex. /autostart on вернёт."
+            else:
+                text = ("Автозапуск включён. /autostart off отключит." if autostart.enabled() else
+                        "Автозапуск выключен, бот работает только с открытым Codex. /autostart on включит.")
+        except OSError:
+            text = "Не удалось изменить автозапуск. Проверь права на ПК."
+        await self.say(text)
+
     async def close(self):
         await self.guests.close()
+        lost = [job for agent in self.claudes.values() for job in agent.state.queue]
+        if lost:
+            with suppress(TelegramBadRequest, TimeoutError, *TRANSIENT):
+                await asyncio.wait_for(self.say("Бот отключается. Не отправил из очереди:\n" + "\n".join(
+                    "• " + brief(job.text) for job in lost), claude=True), 5)
         for agent in self.claudes.values():
             await agent.stop()

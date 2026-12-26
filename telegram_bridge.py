@@ -354,8 +354,8 @@ class WaitForCli(Exception):
     pass
 
 
-def cli_windows():
-    """Открытые окна Codex CLI как пары (pid, папка), от старого к новому."""
+def scan_cli():
+    """Открытые окна Codex CLI и признак того, что среди них есть окно с полным доступом."""
     # Сервер и proxy тоже называются codex.exe и могут пережить закрытие окна CLI.
     found = []
     for proc in psutil.process_iter(["name"]):
@@ -366,11 +366,21 @@ def cli_windows():
             if args and "app-server" not in args and "exec" not in args and "mcp" not in args:
                 if any(x in ("--yolo", "--dangerously-bypass-approvals-and-sandbox") or
                        "danger-full-access" in x for x in args):
-                    return []
+                    return [], True
                 found.append((proc.create_time(), proc.pid, window_folder(proc, args)))
         except psutil.Error:
             continue
-    return [(pid, cwd) for _, pid, cwd in sorted(found, key=lambda w: w[:2])]
+    return [(pid, cwd) for _, pid, cwd in sorted(found, key=lambda w: w[:2])], False
+
+
+def cli_windows():
+    """Открытые окна Codex CLI как пары (pid, папка), от старого к новому."""
+    return scan_cli()[0]
+
+
+def codex_closed():
+    """Окон Codex нет совсем. Окно с полным доступом тоже считается открытым."""
+    return scan_cli() == ([], False)
 
 
 def window_folder(proc, args):
@@ -597,6 +607,18 @@ class Codex:
                 self.proc.terminate()
                 await self.proc.wait()
             await self.reader
+
+
+class NoCodex(Codex):
+    """Замена Codex, пока его окна закрыты и бот работает только с Claude."""
+    async def call(self, method, params):
+        raise ConnectionError()
+
+    def write(self, data):
+        pass
+
+    async def close(self):
+        pass
 
 
 def forwarded(msg):

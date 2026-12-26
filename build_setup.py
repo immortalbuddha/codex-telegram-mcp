@@ -12,7 +12,7 @@ from pathlib import Path
 VERSION = "3.15.3"
 SHA256 = "7a81e95e5d28752c0a22b3eb6511738ce22749c78d58785bcd41678477b1be50"
 FILES = ("install.py", "agent_icons.py", "markdown_text.py", "topics.py", "agents.py", "guest_access.py", "telegram_mcp.py",
-         "telegram_bridge.py", "claude_live.py")
+         "telegram_bridge.py", "claude_live.py", "autostart.py")
 
 
 def prepare(build):
@@ -38,7 +38,7 @@ def compile_setup(build, output):
             rel = path.relative_to(root)
             if not path.is_file() or any(p in {"bin", "__pycache__", "tests", "test", "demos"} for p in rel.parts):
                 continue
-            if path.suffix.lower() in (".exe", ".chm", ".pyc") and str(rel) != "python.exe":
+            if path.suffix.lower() in (".exe", ".chm", ".pyc") and str(rel) not in ("python.exe", "pythonw.exe"):
                 continue
             if path.name in (".env", "bot.dat", "access.json", "direct_url.json") or path.is_symlink():
                 raise ValueError("Обнаружен неожиданный файл в сборке.")
