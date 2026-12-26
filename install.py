@@ -14,8 +14,7 @@ from pathlib import Path
 MODULES = ("agent_icons.py", "markdown_text.py", "telegram_bridge.py", "claude_live.py", "guest_access.py", "agents.py",
            "telegram_mcp.py")
 FOLDERS = """# Папки, в которых бот работает с Codex и Claude. Рабочий стол разрешён всегда.
-# Добавь полный путь отдельной строкой без решётки, например
-# E:\\Code
+# Папку, где ты открыл окно Codex или Claude, бот добавляет сюда сам.
 """
 
 
@@ -179,4 +178,4 @@ if __name__ == "__main__":
     except Exception as exc:
         raise SystemExit(f"Установка не завершена ({type(exc).__name__}). Проверь доступ к .codex и раздел telegram в config.toml.")
     if "--pair" not in sys.argv:
-        print("Telegram MCP установлен. Переоткрой Codex CLI в папке на рабочем столе и отправь боту /status. Другие папки можно добавить в .codex\\telegram\\folders.txt.")
+        print("Telegram MCP установлен. Переоткрой Codex CLI в папке проекта и отправь боту /status.")

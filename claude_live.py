@@ -51,7 +51,7 @@ def current(pid):
                 (process.create_time() + 11644473600) * 10_000_000 - int(start)) > 10000:
             return None
         cwd = Path(row["cwd"]).resolve()
-        if not tg.allowed_folder(cwd) or not cwd.is_dir():
+        if not tg.open_folder(cwd) or not cwd.is_dir():
             return None
         return Window(pid, str(uuid.UUID(row["sessionId"])), cwd, start, row["pidDomain"],
                       row.get("messagingSocketPath") or "", row.get("status", ""))

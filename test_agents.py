@@ -236,6 +236,29 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({n: s.cwd for n, s in self.panel.states.items() if n in ("first", "second", "third")},
                          {"first": code / "Demo481", "second": code / "Demo481"})
 
+    async def test_agent_by_name_of_remembered_folder(self):
+        state, code = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()).resolve()
+        for name in ("Demo481", "Other481"):
+            (code / name).mkdir()
+        (state / "folders.txt").write_text(str(code / "Demo481"), "utf-8")
+        with patch.object(tg, "STATE", state):
+            await self.panel.update(msg("/agent first claude Demo481"))
+            await self.panel.update(msg("/agent second claude Other481"))
+        self.assertEqual(self.panel.states["first"].cwd, code / "Demo481")
+        self.assertNotIn("second", self.panel.states)
+
+    async def test_folder_of_open_claude_window_is_added(self):
+        state, project = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()).resolve()
+        (state / "sessions").mkdir()
+        row = {"pid": 42, "kind": "interactive", "entrypoint": "cli", "procStart": "116444736000000000", "cwd": str(project),
+               "sessionId": "12345678-1234-5678-1234-567812345678", "pidDomain": "win"}
+        (state / "sessions/42.json").write_text(json.dumps(row), "utf-8")
+        process = Obj(name=lambda: "claude.exe", create_time=lambda: 0)
+        with (patch.object(tg, "STATE", state), patch.object(claude_live, "HOME", state),
+              patch.object(claude_live.psutil, "Process", return_value=process)):
+            self.assertEqual(claude_live.current(42).cwd, project)
+            self.assertTrue(tg.allowed_folder(project))
+
     async def test_formatting_survives_denied_emoji(self):
         self.bot.send_message.side_effect = [
             agents.TelegramBadRequest(method=None, message="CUSTOM_EMOJI_INVALID"), Obj(message_id=7)]

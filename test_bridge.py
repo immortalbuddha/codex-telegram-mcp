@@ -312,6 +312,32 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 tg.attachment(str(state / "folders.txt"))
 
+    async def test_folder_of_open_codex_window_is_added_once(self):
+        home, code = Path(tempfile.mkdtemp()).resolve(), Path(tempfile.mkdtemp()).resolve()
+        state, project = home / ".codex/telegram", code / "Проект"
+        state.mkdir(parents=True)
+        (project / ".hidden").mkdir(parents=True)
+        file = state / "folders.txt"
+        file.write_text(f"# {project}", "utf-8")
+        def window(cwd, originator="codex-tui"):
+            return tg.cli_thread({"originator": originator, "cwd": str(cwd)})
+        with patch.object(tg, "STATE", state):
+            self.assertFalse(window(project, "telegram"))
+            for cwd in (home, home.anchor, state, project / ".hidden", code / "missing"):
+                self.assertFalse(window(cwd))
+            self.assertEqual(file.read_text("utf-8"), f"# {project}")
+            self.assertTrue(window(project))
+            self.assertTrue(window(project))
+            self.assertEqual(file.read_text("utf-8"), f"# {project}\n{project}\n")
+            self.assertTrue(tg.allowed_folder(project))
+            self.assertFalse(tg.allowed_folder(code))
+            file.write_text(str(code), "utf-16")
+            before = file.read_bytes()
+            self.assertFalse(window(project))
+            self.assertEqual(file.read_bytes(), before)
+            file.unlink()
+            self.assertTrue(window(project))
+
     async def test_folder_with_bot_settings_is_never_allowed(self):
         home = Path(tempfile.mkdtemp()).resolve()
         state = home / ".codex/telegram"

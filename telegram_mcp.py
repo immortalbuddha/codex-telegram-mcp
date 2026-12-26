@@ -30,7 +30,7 @@ HINTS = {
     "starting": "Запускаю приём сообщений.",
     "standby": "Другая копия держит блокировку. Жду её освобождения.",
     "claude": "Бот занят Claude. Подключусь, когда он освободится.",
-    "waiting_cli": "Оставь одно окно Codex CLI на рабочем столе или в папке из folders.txt.",
+    "waiting_cli": "Оставь одно окно Codex CLI в папке проекта. Папка пользователя целиком и корень диска C: не подходят.",
     "connecting": "Подключаюсь к открытому диалогу Codex.",
     "polling": "Ожидаю ответ Telegram.",
     "conflict": "Останови другой приёмник этого бота или проверь вебхук.",
@@ -287,7 +287,7 @@ async def lifespan(_: Server) -> AsyncIterator[None]:
                 await asyncio.gather(task, return_exceptions=True)
 
 
-app = Server("telegram_mcp", version="2.4.0", lifespan=lifespan)
+app = Server("telegram_mcp", version="2.4.1", lifespan=lifespan)
 
 
 @app.list_tools()

@@ -295,7 +295,7 @@ HELP = """Выбери агента кнопкой и напиши задачу.
 /status имя покажет одного агента.
 /model покажет модель для нового окна Claude.
 /effort покажет уровни выбранного агента. Например, /effort codex high или /effort claude xhigh.
-/agent имя codex папка или /agent имя claude папка создаст агента в папке на рабочем столе или в другой разрешённой папке. Например, /agent test claude Demo.
+/agent имя codex папка или /agent имя claude папка создаст агента в папке на рабочем столе или там, где ты уже открывал Codex или Claude. Например, /agent test claude Demo.
 /access покажет гостей. Для доверенного друга используй /grant ID, для отзыва доступа /revoke ID. Свой номер друг узнает через /id.
 /to имя текст отправит задачу по имени.
 /stop имя остановит задачу. Для окна Claude на ПК остановится только передача ответа. Саму задачу прерви клавишей Esc на ПК.
@@ -404,10 +404,12 @@ class Panel:
             inner = path.parts[1:] if path.is_absolute() else path.parts
             if (path.anchor and not path.is_absolute()) or ".." in inner or any(x.startswith(".") or ":" in x for x in inner):
                 return await self.say("Укажи имя папки или полный путь к ней.")
-            found = [(root / path).resolve() for root in tg.folders()]
+            windows()  # Папки открытых окон Claude попадают в список.
+            # Запомненную папку проекта можно назвать по имени, поэтому ищем и рядом с ней.
+            found = [(p / path).resolve() for root in tg.folders() for p in (root, root.parent)]
             cwd = next((p for p in found if tg.allowed_folder(p) and p.is_dir()), None)
         if not cwd or not tg.allowed_folder(cwd) or not cwd.is_dir():
-            return await self.say("Не нашёл такую папку среди разрешённых. Список на ПК в файле .codex\\telegram\\folders.txt.")
+            return await self.say("Не нашёл такую папку. Открой в ней Codex или Claude на ПК, чтобы бот её запомнил.")
         if engine == "claude":
             self.add_claude(name, cwd)
         else:

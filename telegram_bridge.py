@@ -140,7 +140,7 @@ def chunks(text, label="", limit=4000):
 
 
 def folders():
-    # Список меняют только на ПК, по одной папке в строке. Папка с настройками бота в него не попадает.
+    # По одной папке в строке. Из Telegram список не меняется, папка с настройками бота в него не попадает.
     try:
         lines = (STATE / "folders.txt").read_text(encoding="utf-8-sig").splitlines()
     except (OSError, UnicodeError):
@@ -154,6 +154,26 @@ def allowed_folder(cwd):
     path = Path(cwd).resolve()
     return any(path.is_relative_to(root) and not any(p.startswith(".") for p in path.relative_to(root).parts)
                for root in folders())
+
+
+def open_folder(cwd):
+    """Проверяет папку окна, открытого на ПК. Новую папку проекта бот запоминает сам."""
+    path = Path(cwd).resolve()
+    if allowed_folder(path):
+        return True
+    file = STATE / "folders.txt"
+    try:
+        if (not path.is_dir() or any(p.startswith(".") for p in path.parts)
+                or any(p.samefile(path) for p in STATE.parents)):
+            return False
+        text = file.read_text(encoding="utf-8-sig") if file.exists() else ""
+        if str(path) in (line.strip() for line in text.splitlines()):
+            return False
+        with file.open("a", encoding="utf-8") as stream:
+            stream.write(("\n" if text and not text.endswith("\n") else "") + f"{path}\n")
+    except (OSError, UnicodeError):
+        return False
+    return allowed_folder(path)
 
 
 def clean_inbox():
@@ -299,7 +319,7 @@ def cli_pid():
 
 def cli_thread(t):
     return (t.get("originator") == "codex-tui" and not t.get("parentThreadId")
-            and not t.get("ephemeral") and allowed_folder(t["cwd"]))
+            and not t.get("ephemeral") and open_folder(t["cwd"]))
 
 
 class Codex:
@@ -871,5 +891,5 @@ if __name__ == "__main__":
     except Exception as error:
         print("Ошибка запуска:", type(error).__name__, file=sys.stderr)
         if "--mcp" not in sys.argv:
-            print("Проверь, что в разрешённой папке открыт один диалог Codex CLI.", file=sys.stderr)
+            print("Проверь, что в папке проекта открыт один диалог Codex CLI.", file=sys.stderr)
         sys.exit(1)

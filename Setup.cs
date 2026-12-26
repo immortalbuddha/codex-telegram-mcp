@@ -9,7 +9,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("2.4.0.0")]
+[assembly: AssemblyVersion("2.4.1.0")]
 [assembly: AssemblyProduct("Codex Telegram MCP")]
 
 sealed class Setup : Form
@@ -162,7 +162,7 @@ sealed class Setup : Form
             field.Clear();
             field.Visible = bar.Visible = link.Visible = false;
             title.Text = "Telegram MCP установлен";
-            info.Text = "Закрой окна Codex CLI. Открой одно окно в папке проекта на рабочем столе. Другие папки добавь в folders.txt.";
+            info.Text = "Закрой окна Codex CLI. Открой одно окно в папке проекта.";
             detail.Text = "Отправь боту /status. Если появилась панель агентов, можно давать задачи.";
             next.Text = "Закрыть";
         } catch {
