@@ -269,15 +269,37 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             return {"thread": {"originator": "codex-tui", "cwd": str(tg.DESKTOP), **threads[params["threadId"]]}}
 
         c.call = rpc
-        self.assertIsNone(await c.current_cli())
-        threads["first"] = {}
-        self.assertEqual(await c.current_cli(), "first")
-        threads["second"] = {}
-        self.assertIsNone(await c.current_cli())
-        threads.pop("first")
-        self.assertEqual(await c.current_cli(), "second")
-        threads["second"] = {"cwd": str(tg.DESKTOP / "Demo")}
-        self.assertEqual(await c.current_cli(), "second")
+        with patch.object(tg, "cli_windows", return_value=[(1, tg.DESKTOP.resolve())]):
+            self.assertIsNone(await c.current_cli())
+            threads["first"] = {}
+            self.assertEqual(await c.current_cli(), "first")
+            threads.pop("first")
+            threads["second"] = {"cwd": str(tg.DESKTOP / "Demo")}
+            self.assertEqual(await c.current_cli(), "second")
+
+    async def test_closed_window_and_old_dialog_are_not_open(self):
+        def thread(tid, folder, used):
+            return {"id": tid, "cwd": str(tg.DESKTOP / folder), "createdAt": 1, "recencyAt": used}
+        def opened(folders, *threads):
+            windows = [(pid, folder and (tg.DESKTOP / folder).resolve()) for pid, folder in enumerate(folders)]
+            return [t["id"] for t in tg.open_threads(windows, threads)]
+        a, a_old, b = thread("a", "A", 9), thread("a_old", "A", 5), thread("b", "B", 7)
+        self.assertEqual(opened(["A"], a_old, a, b), ["a"])
+        self.assertEqual(opened(["B", "A"], a_old, a, b), ["b", "a"])
+        self.assertEqual(opened(["A", "A"], a_old, a), ["a", "a_old"])
+        self.assertEqual(opened(["C"], a), ["a"])
+        self.assertEqual(opened([None], a, b), [])
+        self.assertEqual(opened([], a), [])
+
+    async def test_main_window_stays_when_another_opens(self):
+        c = tg.Codex()
+        c.cli = "main"
+        c.call = AsyncMock(side_effect=lambda method, params: {"data": ["new", "main"]} if method == "thread/loaded/list" else
+                           {"thread": {"originator": "codex-tui", "cwd": str(tg.DESKTOP), "createdAt": len(params["threadId"])}})
+        windows = [(1, tg.DESKTOP.resolve()), (2, tg.DESKTOP.resolve())]
+        with patch.object(tg, "cli_windows", return_value=windows):
+            self.assertEqual(await c.current_cli(), "main")
+        self.assertEqual(set(c.windows), {"main", "new"})
 
     async def test_first_telegram_task_starts_in_empty_cli_and_subscribes(self):
         c = tg.Codex()
@@ -322,9 +344,16 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         processes = [Obj(pid=1, info={"name": "codex.exe"}, cmdline=lambda: ["codex.exe", "app-server", "proxy"])]
         with patch("psutil.process_iter", return_value=processes):
             self.assertIsNone(tg.cli_pid())
-            processes.append(Obj(pid=2, info={"name": "codex.exe"}, cmdline=lambda: ["codex.exe"]))
+            def window(pid, created, *args):
+                return Obj(pid=pid, info={"name": "codex.exe"}, cmdline=lambda: ["codex.exe", *args],
+                           create_time=lambda: created, cwd=lambda: str(tg.DESKTOP))
+            processes.append(window(2, 200))
             self.assertEqual(tg.cli_pid(), 2)
-            processes.append(Obj(pid=3, info={"name": "codex.exe"}, cmdline=lambda: ["codex.exe", "resume"]))
+            processes.append(window(3, 100, "-C", "Demo"))
+            root = tg.DESKTOP.resolve()
+            self.assertEqual(tg.cli_windows(), [(3, root / "Demo"), (2, root)])
+            self.assertEqual(tg.cli_pid(), 3)
+            processes.append(window(4, 300, "--yolo"))
             self.assertIsNone(tg.cli_pid())
 
     def test_cli_full_access_or_hidden_project_is_ignored(self):

@@ -262,7 +262,7 @@ async def deliver(bot, owner, text="", files=(), *, claude=None, label=""):
     ids = []
     for part, entities in chunks(text, label):
         if claude is None:
-            msg = await bot.send_message(owner, part, entities=entities or None, disable_web_page_preview=True)
+            msg = await bot.send_message(owner, part, entities=entities or None, disable_web_page_preview=True, **agent_icons.place())
         else:
             msg = await agent_icons.send(bot, owner, [("logo", claude, part)], formatting=entities)
         ids.append(msg.message_id)
@@ -354,9 +354,10 @@ class WaitForCli(Exception):
     pass
 
 
-def cli_pid():
+def cli_windows():
+    """Открытые окна Codex CLI как пары (pid, папка), от старого к новому."""
     # Сервер и proxy тоже называются codex.exe и могут пережить закрытие окна CLI.
-    pids = []
+    found = []
     for proc in psutil.process_iter(["name"]):
         if proc.info["name"] != "codex.exe":
             continue
@@ -365,11 +366,45 @@ def cli_pid():
             if args and "app-server" not in args and "exec" not in args and "mcp" not in args:
                 if any(x in ("--yolo", "--dangerously-bypass-approvals-and-sandbox") or
                        "danger-full-access" in x for x in args):
-                    return None
-                pids.append(proc.pid)
+                    return []
+                found.append((proc.create_time(), proc.pid, window_folder(proc, args)))
         except psutil.Error:
             continue
-    return pids[0] if len(pids) == 1 else None
+    return [(pid, cwd) for _, pid, cwd in sorted(found, key=lambda w: w[:2])]
+
+
+def window_folder(proc, args):
+    try:
+        cwd = Path(proc.cwd())
+        for flag in ("-C", "--cd"):
+            if flag in args[:-1]:
+                cwd /= args[args.index(flag) + 1]
+        return cwd.resolve()
+    except (psutil.Error, OSError):
+        return None
+
+
+def cli_pid():
+    return next((pid for pid, _ in cli_windows()), None)
+
+
+def open_threads(windows, threads):
+    """Диалоги открытых окон. Закрытое окно и /new оставляют свой диалог в памяти сервера Codex."""
+    def used(t):
+        return max(t.get("recencyAt") or 0, t.get("createdAt") or 0)
+    left = sorted(threads, key=used, reverse=True)
+    folders = {cwd for _, cwd in windows}
+    found, lost = [], 0
+    for _, cwd in windows:
+        match = next((t for t in left if Path(t["cwd"]).resolve() == cwd), None)
+        if match:
+            left.remove(match)
+            found.append(match)
+        else:
+            lost += 1
+    # Папка окна и диалога расходится после /resume. Такой диалог берём, только если он определяется однозначно.
+    other = [t for t in left if Path(t["cwd"]).resolve() not in folders]
+    return found + other if len(other) <= lost else found
 
 
 def cli_thread(t):
@@ -384,6 +419,7 @@ class Codex:
         self.events = asyncio.Queue()
         self.thread = None
         self.cli = None
+        self.windows = {}
         self.first_pending = False
         self.cli_started = False
         self.cwd = DESKTOP
@@ -481,14 +517,21 @@ class Codex:
             await self.events.put(None)
 
     async def current_cli(self):
+        """Обновляет список открытых окон и возвращает диалог основного."""
         ids = (await self.call("thread/loaded/list", {}))["data"]
-        matches = []
+        threads = []
         for tid in ids:
             t = (await self.call("thread/read", {"threadId": tid}))["thread"]
             if cli_thread(t):
-                matches.append(tid)
-                self.cli_started = bool(t.get("preview")) or t.get("status", {}).get("type") == "active"
-        return matches[0] if len(matches) == 1 else None
+                threads.append(dict(t, id=tid))
+        self.windows = {t["id"]: t for t in open_threads(cli_windows(), threads)}
+        target = self.cli if self.cli in self.windows else next(iter(self.windows), None)
+        self.cli_started = self.started(target)
+        return target
+
+    def started(self, target):
+        t = self.windows.get(target) or {}
+        return bool(t.get("preview")) or t.get("status", {}).get("type") == "active"
 
     async def resume_cli(self, target):
         # Настройки общего диалога задаёт CLI.
@@ -502,6 +545,25 @@ class Codex:
         self.last_turn = next(iter(turns["data"]), None)
         self.first_pending = False
         return next((t["id"] for t in turns["data"] if t["status"] == "inProgress"), None)
+
+    async def join(self, target):
+        """Подключается к диалогу окна CLI. Возвращает текущую задачу."""
+        turn = None
+        try:
+            turn = await self.resume_cli(target)
+        except WaitForCli:
+            # До первого turn/start у нового окна ещё нет файла истории.
+            t = (await self.call("thread/read", {"threadId": target}))["thread"]
+            if (t["id"] != target or not cli_thread(t) or t.get("preview") != ""
+                    or t["status"]["type"] != "idle" or not t.get("canAcceptDirectInput")):
+                raise
+            config = (await self.call("config/read", {"cwd": t["cwd"]}))["config"]
+            if config.get("sandbox_mode") not in (None, "workspace-write", "read-only"):
+                raise RuntimeError("Неподходящий режим доступа")
+            self.cwd = Path(t["cwd"])
+            self.first_pending = True
+        self.cli = target
+        return turn
 
     async def connect(self, new=False):
         turn = None
@@ -519,20 +581,7 @@ class Codex:
             target = await self.current_cli()
             if not target:
                 raise WaitForCli()
-            try:
-                turn = await self.resume_cli(target)
-            except WaitForCli:
-                # До первого turn/start у нового окна ещё нет файла истории.
-                t = (await self.call("thread/read", {"threadId": target}))["thread"]
-                if (t["id"] != target or not cli_thread(t) or t.get("preview") != ""
-                        or t["status"]["type"] != "idle" or not t.get("canAcceptDirectInput")):
-                    raise
-                config = (await self.call("config/read", {"cwd": t["cwd"]}))["config"]
-                if config.get("sandbox_mode") not in (None, "workspace-write", "read-only"):
-                    raise RuntimeError("Неподходящий режим доступа")
-                self.cwd = Path(t["cwd"])
-                self.first_pending = True
-            self.cli = target
+            turn = await self.join(target)
         previous = self.thread
         self.thread = target
         if previous and previous != target:
@@ -876,7 +925,7 @@ class Chat:
             self.turn = result["turn"]["id"]
             self.answered = False
             await self.subscribe_first()
-            await self.bot.send_chat_action(self.owner, "typing")
+            await self.bot.send_chat_action(self.owner, "typing", **agent_icons.place())
         return True
 
 

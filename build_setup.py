@@ -11,7 +11,7 @@ from pathlib import Path
 
 VERSION = "3.15.3"
 SHA256 = "7a81e95e5d28752c0a22b3eb6511738ce22749c78d58785bcd41678477b1be50"
-FILES = ("install.py", "agent_icons.py", "markdown_text.py", "agents.py", "guest_access.py", "telegram_mcp.py",
+FILES = ("install.py", "agent_icons.py", "markdown_text.py", "topics.py", "agents.py", "guest_access.py", "telegram_mcp.py",
          "telegram_bridge.py", "claude_live.py")
 
 

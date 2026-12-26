@@ -151,7 +151,7 @@ class LiveClaude:
         self.worker = asyncio.create_task(self.watch(w, file, offset, marker))
 
     async def watch(self, w, file, offset, marker):
-        result = {"claude": "claude", "turn": marker, "ok": False}
+        result = {"claude": self.state.name, "turn": marker, "ok": False}
         try:
             result["answer"] = await self.read(w, file, offset, marker)
             result["ok"] = True

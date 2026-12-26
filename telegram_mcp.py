@@ -30,7 +30,7 @@ HINTS = {
     "starting": "Запускаю приём сообщений.",
     "standby": "Другая копия держит блокировку. Жду её освобождения.",
     "claude": "Бот занят Claude. Подключусь, когда он освободится.",
-    "waiting_cli": "Оставь одно окно Codex CLI в папке проекта. Папка пользователя целиком и корень диска не подходят.",
+    "waiting_cli": "Открой окно Codex CLI в папке проекта. Папка пользователя целиком и корень диска не подходят.",
     "connecting": "Подключаюсь к открытому диалогу Codex.",
     "polling": "Ожидаю ответ Telegram.",
     "conflict": "Останови другой приёмник этого бота или проверь вебхук.",
@@ -172,6 +172,7 @@ class Receiver:
         channel = (pid, chat.codex.cli)
         while True:
             await self.check(chat, pid)
+            await panel.sync_windows()
             if time.monotonic() >= self.clean_at:
                 tg.clean_inbox()
                 self.clean_at = time.monotonic() + 86400
