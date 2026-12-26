@@ -1,0 +1,7 @@
+mcp==1.30.0
+pydantic==2.12.5
+aiogram==3.31.0
+psutil==7.2.2
+python-dotenv==1.2.3
+websockets==17.1
+pywin32>=310

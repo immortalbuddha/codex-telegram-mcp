@@ -1,0 +1,354 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, Mock, patch
+
+import agents
+import claude_live
+import telegram_bridge as tg
+from test_bridge import click, msg
+
+
+class ProgressTests(unittest.TestCase):
+    def test_codex_usage_and_duration(self):
+        state = agents.Progress("codex", "Codex", Path("Desktop"))
+        state.start("a", 100, "Тесты")
+        for value in (1240, 1530):
+            state.event("thread/tokenUsage/updated", {"turnId": "a", "tokenUsage": {
+                "total": {"totalTokens": value, "cachedInputTokens": 982}}})
+        state.event("turn/plan/updated", {"turnId": "a", "plan": [
+            {"step": "Собрать", "status": "completed"}, {"step": "Проверить", "status": "inProgress"}]})
+        state.event("item/started", {"turnId": "a", "item": {"type": "commandExecution",
+                    "command": "private command", "commandActions": [{"type": "read", "name": "tests.py"}]}})
+        text = state.describe(165)
+        for part in ("1 мин 5 с", "1 530", "из кэша 982", "Проверить", "tests.py", "1/2"):
+            self.assertIn(part, text)
+        self.assertNotIn("private command", text)
+        state.finish("completed", 170)
+        self.assertIn("1 мин 10 с", state.describe(500))
+        state.start("b", 200, "Вторая")
+        state.event("thread/tokenUsage/updated", {"turnId": "b", "tokenUsage": {"total": {"totalTokens": 1580}}})
+        state.event("item/started", {"turnId": "a", "item": {"type": "webSearch"}})
+        self.assertIn("50", state.describe(201))
+        self.assertNotIn("Проверить", state.describe(201))
+
+    def test_only_exact_thread_usage_from_history(self):
+        root = Path(tempfile.mkdtemp())
+        path = root / "rollout-date-thread.jsonl"
+        def line(value):
+            return json.dumps({"type": "event_msg", "payload": {"type": "token_count",
+                              "info": {"total_token_usage": {"total_tokens": value, "cached_input_tokens": 15}}}}) + "\n"
+        start = '{"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}\n'
+        long_task = '{"type":"response_item","text":"' + "x" * 2_100_000 + '"}\n'
+        path.write_text(line(120) + start + long_task + line(500) + '{"incomplete"', "utf-8")
+        with patch.object(agents, "SESSIONS", root):
+            self.assertEqual(agents.history_usage(path, "thread", "a"), (500, 120, 15))
+            self.assertEqual(agents.history_usage(path, "thread", "b"), (500, None, 15))
+            self.assertEqual(agents.history_usage(path, "other"), (None, None, None))
+        self.assertEqual(agents.history_usage(path, "thread"), (None, None, None))
+
+
+class PanelTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bot = AsyncMock()
+        self.bot.send_message.return_value = Obj(message_id=15)
+        self.rpc = Obj(thread="main", cli="main", cwd=tg.DESKTOP, first_pending=False, events=asyncio.Queue(),
+                       call=AsyncMock(return_value={"turn": {"id": "turn1"}}), write=Mock())
+        self.chat = tg.Chat(self.bot, 7, self.rpc)
+        self.chat.active = True
+        self.panel = agents.Panel(self.chat, 100)
+        self.window = Obj(pid=42, sid="first", cwd=tg.DESKTOP, status="idle", pipe="local")
+        self.windows = self.enterContext(patch.object(agents, "windows", return_value=[self.window]))
+
+    async def test_dashboard_routing_and_stale_stop(self):
+        await self.panel.update(msg("/status", user=8))
+        self.bot.send_message.assert_not_called()
+        await self.panel.update(msg("/codex Проверь проект"))
+        self.assertEqual(self.rpc.call.await_args.args[1]["input"][0]["text"], "Проверь проект")
+        await self.panel.update(msg("/status"))
+        reply = self.bot.send_message.await_args
+        self.assertIn("Codex CLI", reply.args[1])
+        self.assertIn("Проверь проект", reply.args[1])
+        rows = reply.kwargs["reply_markup"].inline_keyboard
+        stop = next(b.callback_data for row in rows for b in row if b.callback_data.startswith("stop:"))
+        await self.panel.update(click("use:claude"))
+        self.assertEqual(self.panel.selected, "claude")
+        await self.panel.update(click(stop, user=8))
+        self.rpc.call.assert_awaited_once()
+        await self.panel.event({"method": "turn/completed", "params": {"threadId": "main",
+                                "turn": {"id": "turn1", "status": "completed"}}})
+        self.rpc.call.return_value = {"turn": {"id": "next"}}
+        await self.panel.update(msg("/codex Новая задача"))
+        await self.panel.update(click(stop))
+        self.assertEqual(self.rpc.call.await_count, 2)
+        await self.panel.update(msg("/stop codex"))
+        self.rpc.call.assert_awaited_with("turn/interrupt", {"threadId": "main", "turnId": "next"})
+
+    async def test_separate_codex_agent_receives_only_its_events(self):
+        self.rpc.call.side_effect = [
+            {"thread": {"id": "second"}, "sandbox": {"type": "workspaceWrite"}, "cwd": str(tg.DESKTOP)},
+            {"turn": {"id": "t2"}}, {"turn": {"id": "t1"}}, {}]
+        await self.panel.update(msg("/agent tests codex"))
+        await self.panel.update(msg("Проверить"))
+        await self.panel.update(msg("/codex Первая"))
+        self.assertEqual([x.args[1].get("threadId") for x in self.rpc.call.await_args_list], [None, "second", "main"])
+        self.assertEqual(self.chat.turn, "t1")
+        self.bot.reset_mock()
+        for thread in ("outside", "second"):
+            await self.panel.event({"method": "item/completed", "params": {"threadId": thread, "turnId": "t2",
+                "item": {"type": "agentMessage", "phase": "final_answer", "text": "Результат"}}})
+        self.bot.send_message.assert_awaited_once()
+        self.assertIn("tests", self.bot.send_message.await_args.args[1])
+        self.assertIn("токенов за задачу", self.bot.send_message.await_args.args[1])
+        await self.panel.update(msg("/stop"))
+        self.rpc.call.assert_awaited_with("turn/interrupt", {"threadId": "second", "turnId": "t2"})
+
+    async def test_forwarded_command_cannot_select_or_start_claude(self):
+        update = msg("/claude Привет")
+        update.message.forward_origin = Obj()
+        await self.panel.update(update)
+        self.assertEqual(self.panel.selected, "codex")
+        self.assertIn("Переслан", self.rpc.call.await_args.args[1]["input"][0]["text"])
+
+    async def test_watch_edits_one_message_and_ends_on_completion(self):
+        state = self.panel.states["claude"]
+        state.start("current", 100)
+        with patch.object(agents.time, "monotonic", return_value=200):
+            await self.panel.update(click("watch"))
+            await self.panel.refresh()
+            self.bot.edit_message_text.assert_awaited_once()
+        with patch.object(agents.time, "monotonic", return_value=215):
+            await self.panel.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        self.assertEqual(self.bot.edit_message_text.await_args.kwargs["message_id"], 15)
+        state.finish("completed", 225)
+        await self.panel.refresh()
+        self.assertIsNone(self.panel.watch)
+        self.assertIn("Готово", self.bot.edit_message_text.await_args.args[0])
+        self.bot.send_message.assert_not_called()
+
+    async def test_directed_question_and_text_with_slash_are_not_commands(self):
+        self.chat.question = (45, [{"id": "q"}], {})
+        await self.panel.update(click("use:claude"))
+        await self.panel.update(msg("/to codex Первый"))
+        self.rpc.write.assert_called_once_with({"id": 45, "result": {"answers": {"q": {"answers": ["Первый"]}}}})
+        await self.panel.update(msg("/to codex /new"))
+        self.assertEqual(self.rpc.call.await_args.args[1]["input"][0]["text"], "/new")
+        self.assertEqual(self.panel.selected, "claude")
+
+    async def test_project_must_be_visible_and_inside_desktop(self):
+        for value in ("..", ".codex", "C:\\", "missing-agent-project-481"):
+            await self.panel.update(msg("/agent invalid codex " + value))
+        self.assertEqual(self.panel.selected, "codex")
+        self.rpc.call.assert_not_called()
+
+    async def test_maximum_panel_fits_and_buttons_target_correct_agents(self):
+        for i in range(6):
+            self.panel.add_claude(f"agent{i}", tg.DESKTOP)
+        for s in self.panel.states.values():
+            s.start("t", 100, "x" * 150)
+            s.total = 1000000
+            s.step = s.plan = s.note = "y" * 90
+        await self.panel.dashboard(help_text=True)
+        msg_args = self.bot.send_message.await_args
+        self.assertLess(len(msg_args.args[1]), 4096)
+        buttons = [b.callback_data for row in msg_args.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertEqual(len([s for s in buttons if s.startswith("stop:")]), 8)
+        self.assertTrue(all(len(s.encode()) <= 64 for s in buttons))
+
+
+    async def test_claude_button_and_command_use_open_window(self):
+        with patch.object(asyncio, "create_subprocess_exec") as spawn:
+            await self.panel.update(click("use:claude"))
+            live = self.panel.claudes["claude"]
+            self.assertEqual(live.window, self.window)
+            self.assertIn("окно", self.bot.edit_message_text.await_args.args[0].lower())
+            with patch.object(live, "start", new_callable=AsyncMock) as start:
+                await self.panel.update(msg("Проверить проект"))
+                start.assert_awaited_once_with("Проверить проект")
+                await self.panel.update(msg("/codex"))
+                await self.panel.update(msg("/claude Проверить снова"))
+                start.assert_awaited_with("Проверить снова")
+                self.assertEqual(self.panel.selected, "codex")
+            spawn.assert_not_called()
+
+    async def test_missing_window_opens_console_once_with_opus(self):
+        self.windows.return_value = []
+        with patch.object(claude_live.subprocess, "Popen") as launch, \
+                patch.object(claude_live, "current", return_value=self.window):
+            launch.return_value.poll.return_value = None
+            await self.panel.update(click("use:claude"))
+            await self.panel.update(msg("/claude"))
+            launch.assert_called_once_with([str(claude_live.EXE), "--model", "claude-opus-5-6"],
+                cwd=tg.DESKTOP, creationflags=claude_live.subprocess.CREATE_NEW_CONSOLE)
+            self.assertEqual(self.panel.selected, "claude")
+            await self.panel.close()
+            launch.return_value.terminate.assert_not_called()
+
+    async def test_model_only_for_next_visible_window(self):
+        self.windows.return_value = []
+        await self.panel.update(msg("/model sonnet"))
+        await self.panel.update(msg("/model --anything"))
+        with patch.object(claude_live.subprocess, "Popen") as launch, \
+                patch.object(claude_live, "current", return_value=self.window):
+            launch.return_value.poll.return_value = None
+            await self.panel.update(msg("/claude"))
+            self.assertEqual(launch.call_args.args[0][-1], "claude-sonnet-5-6")
+
+    async def test_effort_before_launch_and_untrusted_inputs(self):
+        self.windows.return_value = []
+        for value in ("low", "medium", "high", "max", "xhigh"):
+            await self.panel.update(msg("/effort " + value))
+            self.assertEqual(self.panel.claudes["claude"].effort, value)
+        await self.panel.update(msg("/effort high --tools all"))
+        await self.panel.update(msg("/effort low", user=8))
+        await self.panel.update(msg("/effort"))
+        self.assertIn("xhigh", self.bot.send_message.await_args.args[1])
+        with patch.object(claude_live.subprocess, "Popen") as launch, \
+                patch.object(claude_live, "current", return_value=self.window):
+            launch.return_value.poll.return_value = None
+            await self.panel.update(click("use:claude"))
+            self.assertEqual(launch.call_args.args[0][-2:], ["--effort", "xhigh"])
+            await self.panel.update(msg("/effort default"))
+            self.assertIsNone(self.panel.claudes["claude"].effort)
+            launch.assert_called_once()
+
+    async def test_effort_of_separate_agent_and_forwarded_command(self):
+        await self.panel.update(msg("/agent second claude"))
+        await self.panel.update(msg("/effort xhigh"))
+        agent = self.panel.claudes["second"]
+        args = agent.args()
+        self.assertEqual(args[args.index("--effort")+1], "xhigh")
+        self.assertIsNone(self.panel.claudes["claude"].effort)
+        update = msg("/effort max")
+        update.message.forward_origin = Obj()
+        with patch.object(agent, "start", new_callable=AsyncMock) as send:
+            await self.panel.update(update)
+            self.assertIn("Пересланное", send.await_args.args[0])
+            self.assertEqual(agent.effort, "xhigh")
+
+    async def test_multiple_claude_windows_and_stale_selection(self):
+        other = Obj(sid="second", pid=99, cwd=tg.DESKTOP, status="idle", pipe="other")
+        self.windows.return_value.append(other)
+        agent = self.panel.claudes["claude"]
+        with patch.object(agent, "start", new_callable=AsyncMock) as send, \
+                patch.object(agent, "launch", new_callable=AsyncMock) as launch:
+            await self.panel.update(msg("/claude"))
+            self.assertEqual(self.panel.selected, "codex")
+            rows = self.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([r[0].callback_data for r in rows], ["window:first", "window:second"])
+            await self.panel.update(click("window:second", user=8))
+            self.assertIsNone(agent.window)
+            await self.panel.update(click("window:second"))
+            self.assertIs(agent.window, other)
+            other.status = "busy"
+            await self.panel.update(msg("Пока занят"))
+            self.windows.return_value = [self.window]
+            await self.panel.update(msg("Не в соседнее окно"))
+            self.windows.return_value = []
+            await self.panel.update(click("window:second"))
+            send.assert_not_called()
+            launch.assert_not_called()
+
+    async def test_live_reply_after_marker_only(self):
+        agent = self.panel.claudes["claude"]
+        f = Path(tempfile.mkdtemp()) / "session.jsonl"
+        def line(kind, text, sid="first", **extra):
+            message = {"role": kind, "content": text if kind == "user" else [{"type": "text", "text": text}],
+                       "stop_reason": "end_turn"}
+            return json.dumps(dict(type=kind, sessionId=sid, message=message, **extra)) + "\n"
+        f.write_text(line("assistant", "earlier"), "utf8")
+        self.window.history = lambda: f
+        with patch.object(claude_live, "post") as post:
+            await self.panel.update(msg("/claude вопрос"))
+            marker = agent.state.turn
+            post.assert_called_once_with(self.window, marker, "вопрос")
+            with f.open("a", encoding="utf8") as out:
+                out.write(line("assistant", "local"))
+                out.write(line("user", f"[Telegram {marker}]", origin={"kind": "peer"}))
+                out.write(line("assistant", "different", "second"))
+                out.write(line("assistant", "child", isSidechain=True))
+                out.write(line("user", [{"type": "tool_result"}]))
+                out.write(line("assistant", "finish"))
+            await self.panel.event(await asyncio.wait_for(self.rpc.events.get(), 2))
+            text = self.bot.send_message.await_args.args[1]
+            self.assertIn("[claude] finish", text)
+            self.assertFalse(any(x in text for x in ("earlier", "local", "different", "child")))
+
+    async def test_pc_input_cannot_leak_to_telegram(self):
+        agent = self.panel.claudes["claude"]
+        file = Path(tempfile.mkdtemp()) / "session.jsonl"
+        rows = [dict(type="user", sessionId="first", origin={"kind": "peer"}, message={"content": "[Telegram abc]"}),
+                dict(type="user", sessionId="first", message={"content": "personal"})]
+        file.write_text("".join(json.dumps(r)+"\n" for r in rows), "utf8")
+        await agent.watch(self.window, file, 0, "abc")
+        event = self.rpc.events.get_nowait()
+        self.assertFalse(event["ok"])
+        self.assertNotIn("personal", event["answer"])
+
+    async def test_parallel_claude_and_codex_with_usage_and_resume(self):
+        await self.panel.update(msg("/agent second claude"))
+        reader = asyncio.StreamReader()
+        proc = Obj(stdout=reader, stdin=Mock(drain=AsyncMock()), returncode=0, wait=AsyncMock())
+        with patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)) as create:
+            await self.panel.update(msg("/to second Проверь тесты"))
+            await self.panel.update(msg("/codex Исправь текст"))
+            self.assertEqual(self.chat.turn, "turn1")
+            args = create.await_args.args
+            self.assertNotIn("Проверь тесты", args)
+            self.assertIn("--restricted", args)
+            self.assertIn("--strict-mcp-config", args)
+            self.assertNotIn("Bash", args[args.index("--tools") + 1])
+            self.assertEqual(create.await_args.kwargs["cwd"], tg.DESKTOP)
+            reader.feed_data((json.dumps({"type": "assistant", "message": {"id": "m",
+                "usage": {"input_tokens": 12, "output_tokens": 1},
+                "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "private/path/main.py"}}]}})
+                + "\n").encode())
+            await asyncio.sleep(.01)
+            proc.stdin.write.assert_called_once_with("Проверь тесты".encode())
+            await self.panel.update(msg("/status"))
+            text = self.bot.send_message.await_args.args[1]
+            self.assertIn("Читает main.py", text)
+            self.assertNotIn("private/path", text)
+            self.assertIn("Исправь текст", text)
+            reader.feed_data((json.dumps({"type": "result", "subtype": "success", "session_id": "session",
+                "usage": {"input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 2,
+                          "cache_creation_input_tokens": 1}, "result": "Ответ"}) + "\n").encode())
+            await self.panel.event(await asyncio.wait_for(self.rpc.events.get(), 1))
+            self.assertIn("[second] Ответ", self.bot.send_message.await_args.args[1])
+            self.assertEqual(self.panel.states["second"].total, 20)
+            self.assertEqual(self.panel.states["second"].cached, 2)
+            self.assertEqual(self.panel.claudes["second"].args()[-2:], ["--resume", "session"])
+            self.assertEqual(self.chat.turn, "turn1")
+            self.assertIsNone(self.panel.states["second"].turn)
+
+    async def test_claude_stop_ignores_late_completion_and_keeps_codex_running(self):
+        await self.panel.update(msg("/codex Другая задача"))
+        await self.panel.update(msg("/agent second claude"))
+        agent = self.panel.claudes["second"]
+        agent.state.start("old", 100)
+        agent.proc = Mock(returncode=None)
+        await self.panel.update(msg("/stop second"))
+        agent.proc.terminate.assert_called_once()
+        self.assertEqual(self.chat.turn, "turn1")
+        self.bot.reset_mock()
+        await self.panel.event({"claude": "second", "turn": "old", "ok": False})
+        self.bot.send_message.assert_not_called()
+
+    async def test_approval_is_bound_to_agent_despite_selection(self):
+        self.rpc.call.side_effect = [
+            {"thread": {"id": "second"}, "sandbox": {"type": "workspaceWrite"}, "cwd": str(tg.DESKTOP)},
+            {"turn": {"id": "t2"}}]
+        await self.panel.update(msg("/agent tests codex"))
+        await self.panel.update(msg("Проверить"))
+        await self.panel.event({"method": "item/commandExecution/requestApproval", "id": 18,
+            "params": {"threadId": "second", "turnId": "t2", "command": "python -V"}})
+        self.assertIn("[tests]", self.bot.send_message.await_args.args[1])
+        key = next(iter(self.panel.chats["tests"].buttons))
+        await self.panel.update(click("use:claude"))
+        await self.panel.update(click("yes:" + key))
+        await self.panel.update(click("yes:" + key))
+        self.rpc.write.assert_called_once_with({"id": 18, "result": {"decision": "accept"}})

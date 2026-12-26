@@ -1,0 +1,17 @@
+.venv/
+venv-mcp/
+__pycache__/
+*.py[cod]
+.env*
+*.dat
+*.json
+*.jsonl
+*.lock
+*.status
+*.tmp
+*.mcp-stage
+*.before-*
+*.log
+*.zip
+*.toml
+inbox/
