@@ -12,14 +12,16 @@ import time
 from contextlib import suppress
 from ipaddress import IPv4Address
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import psutil
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramConflictError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTimeout
 from aiohttp.resolver import ThreadedResolver
+from aiohttp_socks import ProxyConnectionError, ProxyError as ProxyRefused, ProxyTimeoutError
 from dotenv import dotenv_values
 
 if __name__ == "__main__" and sys.flags.isolated:
@@ -98,14 +100,61 @@ class TelegramResolver(ThreadedResolver):
             raise
 
 
+class ProxyError(ValueError):
+    pass
+
+
+def proxy():
+    # Адрес одной строкой. Пустой файл или его отсутствие означает прямое подключение.
+    try:
+        lines = (STATE / "proxy.txt").read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        raise ProxyError("Не удалось прочитать proxy.txt.") from None
+    lines = [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
+    if not lines:
+        return None
+    try:
+        url = urlsplit(lines[0])
+        valid = len(lines) == 1 and url.scheme in ("http", "socks4", "socks5") and url.hostname and url.port
+    except ValueError:
+        valid = False
+    if not valid:  # Адрес может содержать пароль, поэтому в сообщение не попадает.
+        raise ProxyError("Проверь адрес прокси в proxy.txt.")
+    return lines[0]
+
+
+class ProxySession(AiohttpSession):
+    # Сбой прокси должен выглядеть как обычный сбой сети, иначе бот сбросит подключение и список агентов.
+    FAILED = (ProxyConnectionError, ProxyRefused, ProxyTimeoutError)
+
+    async def make_request(self, bot, method, timeout=None):
+        try:
+            return await super().make_request(bot, method, timeout=timeout)
+        except self.FAILED:
+            raise TelegramNetworkError(method=method, message="Прокси не отвечает") from None
+
+    async def stream_content(self, *args, **kwargs):
+        try:
+            async for chunk in super().stream_content(*args, **kwargs):
+                yield chunk
+        except self.FAILED:
+            raise ClientConnectionError("Прокси не отвечает") from None
+
+
 def telegram(token=None):
     if token is None:
         if (STATE / "bot.dat").exists():
             token = local_bot()[1]
         else:
             token = dotenv_values(CLAUDE / ".env", interpolate=False, encoding="utf-8-sig")["TELEGRAM_BOT_TOKEN"]
-    session = AiohttpSession()
-    session._connector_init["resolver"] = TelegramResolver()
+    address = proxy()
+    if address:  # Имя api.telegram.org определяет сам прокси.
+        session = ProxySession(proxy=address)
+    else:
+        session = AiohttpSession()
+        session._connector_init["resolver"] = TelegramResolver()
     return Bot(token, session=session)
 
 

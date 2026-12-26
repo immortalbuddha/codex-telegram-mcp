@@ -35,6 +35,7 @@ HINTS = {
     "polling": "Ожидаю ответ Telegram.",
     "conflict": "Останови другой приёмник этого бота или проверь вебхук.",
     "auth": "Проверь привязку бота на ПК. В старой установке проверь владельца в allowlist Claude.",
+    "proxy": "Проверь адрес прокси в .codex\\telegram\\proxy.txt.",
     "network": "Telegram не отвечает. Повторю подключение.",
     "limited": "Telegram временно ограничил запросы. Жду разрешённого времени.",
     "retry": "Соединение прервалось. Подключусь снова.",
@@ -112,6 +113,8 @@ class Receiver:
                 self.state, delay = "limited", exc.retry_after
             except TelegramNetworkError:
                 self.state, delay = "network", 5
+            except tg.ProxyError:
+                self.state, delay = "proxy", 10
             except (TelegramUnauthorizedError, FileNotFoundError, ValueError, KeyError):
                 self.state, delay = "auth", 10
             except Exception as exc:

@@ -10,6 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock, patch
 
+from aiogram.exceptions import TelegramNetworkError
+from aiohttp import ClientError
+
 import install
 import telegram_bridge as tg
 
@@ -68,6 +71,42 @@ class Tests(unittest.IsolatedAsyncioTestCase):
               patch("aiohttp.ClientSession.get") as get):
             self.assertEqual(await tg.TelegramResolver().resolve("api.telegram.org", 443), ["local"])
             get.assert_not_called()
+
+    async def test_proxy_file(self):
+        state = Path(tempfile.mkdtemp())
+        with patch.object(tg, "STATE", state):
+            self.assertIsNone(tg.proxy())
+            for text, result in (("", None), ("# socks5://a:1\n\n", None), ("socks5://u:p@host:1080\n", "socks5://u:p@host:1080"),
+                                 ("\ufeffhttp://127.0.0.1:8080", "http://127.0.0.1:8080")):
+                (state / "proxy.txt").write_text(text, "utf-8")
+                self.assertEqual(tg.proxy(), result)
+            for text in ("host:1080", "socks5://host", "ftp://secret:1", "http://a:1\nhttp://b:2", "socks5://secret:port"):
+                (state / "proxy.txt").write_text(text, "utf-8")
+                with self.assertRaises(tg.ProxyError) as error:
+                    tg.telegram("123456:" + "a" * 30)
+                self.assertNotIn("secret", str(error.exception))
+
+    async def test_requests_go_through_proxy_and_its_failure_is_a_network_error(self):
+        hosts = []
+        async def socks(reader, writer):
+            await reader.readexactly(3)
+            writer.write(b"\x05\x00")
+            await reader.readexactly(4)
+            hosts.append(await reader.readexactly((await reader.readexactly(1))[0]))
+            writer.write(b"\x05\x05\x00\x01" + bytes(6))  # Соединение отклонено.
+            await writer.drain()
+            writer.close()
+        state = Path(tempfile.mkdtemp())
+        server = await asyncio.start_server(socks, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        (state / "proxy.txt").write_text(f"socks5://127.0.0.1:{port}", "utf-8")
+        with patch.object(tg, "STATE", state):
+            async with server, tg.telegram("123456:" + "a" * 30).context() as bot:
+                with self.assertRaises(TelegramNetworkError):
+                    await bot.get_me(request_timeout=5)
+                with self.assertRaises(ClientError):
+                    await bot.download_file("photo.jpg", timeout=5)
+        self.assertEqual(hosts, [b"api.telegram.org"] * 2)
 
     async def test_not_owner_or_group(self):
         forwarded = msg("/codex", 11)

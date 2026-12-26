@@ -154,6 +154,7 @@ sealed class Setup : Form
                 if (p.ExitCode != 0) {
                     if (error.Contains("Время ожидания")) problem = "Время истекло. Повтори привязку и отправь новую команду.";
                     if (error.Contains("уже подключён")) problem = "Бот уже занят. Создай отдельного бота в @BotFather.";
+                    if (error.Contains("proxy.txt")) problem = "Проверь адрес прокси в файле .codex\\telegram\\proxy.txt.";
                     if (error.Contains("подключиться к боту")) problem = "Проверь токен и подключение к Telegram.";
                     throw new InvalidOperationException();
                 }
