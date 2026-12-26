@@ -33,9 +33,18 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         if method == "config/read":
             return {"config": {"mcp_servers": {"telegram": {}, "other": {}}}}
         if method == "thread/start":
-            return {"thread": {"id": "g" + Path(params["cwd"]).name}, "cwd": params["cwd"],
-                    "sandbox": {"type": "workspaceWrite", "networkAccess": False, "writableRoots": []},
-                    "approvalPolicy": "never"}
+            config = params["config"]
+            if "sandbox" in params:
+                write = params["sandbox"] == "workspace-write"
+                net, profile = config["sandbox_workspace_write.network_access"], None
+            else:
+                profile = config["default_permissions"]
+                write = config[f"permissions.{profile}.filesystem"][":workspace_roots"]["."] == "write"
+                net = config[f"permissions.{profile}.network.enabled"]
+            return {"thread": {"id": "g" + Path(params["cwd"]).name}, "cwd": params["cwd"], "approvalPolicy": "never",
+                    "sandbox": {"type": "workspaceWrite", "networkAccess": net, "writableRoots": []} if write
+                    else {"type": "readOnly", "networkAccess": net},
+                    "activePermissionProfile": {"id": profile} if profile else None}
         if method == "turn/start":
             return {"turn": {"id": "t" + params["threadId"]}}
         return {}
@@ -95,7 +104,11 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         start = next(c.args[1] for c in self.rpc.call.await_args_list if c.args[0] == "thread/start")
         self.assertEqual(start["cwd"], str(tg.DESKTOP / "CodexGuests/8"))
         self.assertEqual(start["approvalPolicy"], "never")
-        self.assertEqual(start["sandbox"], "workspace-write")
+        self.assertNotIn("sandbox", start)
+        self.assertEqual(start["config"]["windows.sandbox"], "mxc")
+        self.assertEqual(start["config"]["permissions.telegram_guest.filesystem"],
+                         {":minimal": "read", ":workspace_roots": {".": "write"}})
+        self.assertFalse(start["config"]["permissions.telegram_guest.network.enabled"])
         self.assertFalse(start["config"]["mcp_servers.telegram.enabled"])
         self.assertFalse(start["config"]["mcp_servers.other.enabled"])
         await self.panel.event({"method": "item/commandExecution/requestApproval", "id": 6,
@@ -166,6 +179,100 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         await self.guest("/id")
         self.assertEqual(self.bot.send_message.await_args.args[0], 8)
         self.assertEqual((self.panel.guests.senders, self.panel.guests.outbox), ({}, {}))
+
+    def started(self):
+        return [c.args[1] for c in self.rpc.call.await_args_list if c.args[0] == "thread/start"]
+
+    async def test_owner_changes_rights_and_dialog_restarts(self):
+        project = tg.DESKTOP / "Demo"
+        project.mkdir()
+        await self.panel.update(msg("/grant 8"))
+        await self.guest("task")
+        for text in ("net on", "write off", f"folder {project}", "limit 5"):
+            await self.panel.update(msg(f"/access 8 {text}"))
+        self.assertIn(("turn/interrupt", {"threadId": "g8", "turnId": "tg8"}),
+                      [c.args for c in self.rpc.call.await_args_list])
+        self.panel = agents.Panel(self.chat, 100)
+        await self.guest("again")
+        config = self.started()[-1]["config"]
+        self.assertTrue(config["permissions.telegram_guest.network.enabled"])
+        self.assertEqual(config["permissions.telegram_guest.filesystem"], {
+            ":minimal": "read", ":workspace_roots": {".": "read"},
+            str(project.resolve()): {".": "read", "**/.env*": "deny", "**/*.pem": "deny", "**/*.key": "deny"}})
+        self.assertEqual(self.panel.guests.allowed[8].left(), 4)
+        await self.panel.update(msg(f"/access 8 folder {project}"))
+        self.assertEqual(self.panel.guests.allowed[8].folders, [])
+        saved = dict(self.panel.guests.allowed)
+        for text in ("net", "net yes", "limit -1", "folder Demo", f"folder {project.anchor}", "folder C:\\missing", "root on"):
+            await self.panel.update(msg(f"/access 8 {text}"))
+        self.assertEqual(self.panel.guests.allowed, saved)
+
+    async def test_rights_buttons_belong_to_owner(self):
+        await self.panel.update(msg("/grant 8"))
+        markup = self.bot.send_message.await_args.kwargs["reply_markup"]
+        data = markup.inline_keyboard[0][0].callback_data
+        self.assertEqual(data, "guest:8:net-on")
+        await self.panel.update(click(data, 8))
+        self.assertFalse(self.panel.guests.allowed[8].net)
+        for _ in range(2):
+            await self.panel.update(click(data))
+            self.assertTrue(self.panel.guests.allowed[8].net)
+        self.assertIn("разрешена", self.bot.edit_message_text.await_args.args[0])
+        await self.guest("/access 8 write off")
+        self.assertTrue(self.panel.guests.allowed[8].write)
+
+    async def test_daily_limit(self):
+        await self.panel.update(msg("/grant 8"))
+        await self.panel.update(msg("/access 8 limit 1"))
+        async def finish():
+            await self.panel.event({"method": "turn/completed", "params": {"threadId": "g8", "turn": {"id": "tg8", "status": "completed"}}})
+        await self.guest("one")
+        await finish()
+        self.rpc.call.reset_mock()
+        await self.guest("two")
+        self.rpc.call.assert_not_called()
+        self.assertIn("Лимит", self.bot.send_message.await_args.args[1])
+        self.panel.guests.allowed[8].day = "2026-01-01"
+        await self.guest("next day")
+        self.assertEqual(self.rpc.call.await_args.args[0], "turn/start")
+
+    async def test_old_guest_list_and_damaged_rights(self):
+        path = self.panel.guests.path
+        path.write_text("[8, 9]")
+        self.assertEqual(agents.Panel(self.chat, 100).guests.allowed, {8: guest_access.Rights(), 9: guest_access.Rights()})
+        for text in ('{"8": {"net": 1}}', '{"8": {"root": true}}', '{"8": []}', '{"8": {"limit": -1}}', '{"-8": {}}', '"8"', "[true]", "7"):
+            path.write_text(text)
+            self.assertIsNone(agents.Panel(self.chat, 100).guests.allowed, text)
+
+    async def test_without_mxc_owner_is_warned_once(self):
+        await self.panel.update(msg("/grant 8"))
+        await self.panel.update(msg("/grant 9"))
+        def old_codex(method, params):
+            if method == "thread/start" and "sandbox" not in params:
+                raise RuntimeError("Codex RPC")
+            return self.rpc_answer(method, params)
+        self.rpc.call.side_effect = old_codex
+        self.bot.send_message.reset_mock()
+        await self.guest("task")
+        await self.guest("task", 9)
+        self.assertEqual([p.get("sandbox") for p in self.started()], [None, "workspace-write", "workspace-write"])
+        warnings = [c for c in self.bot.send_message.await_args_list if "без изоляции" in c.args[1]]
+        self.assertEqual([c.args[0] for c in warnings], [7])
+        await self.panel.update(msg("/access 8"))
+        self.assertIn("другие файлы на ПК тоже", self.bot.send_message.await_args.args[1])
+
+    async def test_working_isolation_is_never_weakened(self):
+        await self.panel.update(msg("/grant 8"))
+        await self.panel.update(msg("/grant 9"))
+        await self.guest("task")
+        def broken(method, params):
+            if method == "thread/start":
+                raise RuntimeError("Codex RPC")
+            return self.rpc_answer(method, params)
+        self.rpc.call.side_effect = broken
+        await self.guest("task", 9)
+        self.assertFalse(any("sandbox" in p for p in self.started()))
+        self.assertNotIn(9, self.panel.guests.dialogs)
 
     async def test_rejects_unsafe_sandbox(self):
         await self.panel.update(msg("/grant 8"))
