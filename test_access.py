@@ -6,7 +6,11 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock, patch
 from datetime import datetime, UTC
 
+from aiogram.exceptions import TelegramRetryAfter
+
+import agent_icons
 import agents
+import guest_access
 import telegram_bridge as tg
 import telegram_mcp
 from test_bridge import click, msg
@@ -37,7 +41,12 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         return {}
 
     async def guest(self, text, uid=8):
-        return await self.panel.update(msg(text, uid, uid))
+        result = await self.panel.update(msg(text, uid, uid))
+        await self.sent()
+        return result
+
+    async def sent(self):
+        await asyncio.gather(*self.panel.guests.senders.values())
 
     async def test_only_real_owner_can_grant_and_revoke(self):
         await self.guest("/id")
@@ -104,6 +113,7 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
             await self.panel.event({"method": "item/completed", "params": {
                 "threadId": thread, "turnId": turn,
                 "item": {"type": "agentMessage", "phase": phase, "text": "answer"}}}, notify=False)
+            await self.sent()
         await answer("g8", "tg9")
         await answer("g8", "tg8", "commentary")
         await answer("main", "tg8")
@@ -122,6 +132,40 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         self.panel = agents.Panel(self.chat, 100)
         await self.guest("once more")
         self.rpc.call.assert_not_called()
+
+    async def test_limited_guest_chat_does_not_delay_others(self):
+        await self.panel.update(msg("/grant 8"))
+        released = asyncio.Event()
+        async def send(uid, text, **_):
+            if uid == 8 and not released.is_set():
+                raise TelegramRetryAfter(method=None, message="test", retry_after=60)
+            return Obj(message_id=1)
+        self.bot.send_message.side_effect = send
+        with patch.object(agent_icons.asyncio, "sleep", side_effect=lambda _: released.wait()):
+            async with asyncio.timeout(2):
+                await self.panel.update(msg("/id", 8, 8))
+                await self.panel.update(msg("/status", 8, 8))
+                await self.panel.update(msg("/access"))
+                self.assertEqual({c.args[0] for c in self.bot.send_message.await_args_list}, {7})
+                released.set()
+                await self.sent()
+        texts = [c.args[1] for c in self.bot.send_message.await_args_list if c.args[0] == 8]
+        self.assertIn("ID 8", texts[0])
+        self.assertIn("прислать задачу", texts[-1])
+
+    async def test_revoke_drops_unsent_replies_and_queue_is_limited(self):
+        await self.panel.update(msg("/grant 8"))
+        self.bot.send_message.reset_mock()
+        for _ in range(50):
+            await self.panel.update(msg("/status", 8, 8))
+        self.assertEqual(len(self.panel.guests.outbox[8]), guest_access.OUTBOX)
+        sender = self.panel.guests.senders[8]
+        await self.panel.update(msg("/revoke 8"))
+        await asyncio.gather(sender, return_exceptions=True)
+        self.assertEqual({c.args[0] for c in self.bot.send_message.await_args_list} - {7}, set())
+        await self.guest("/id")
+        self.assertEqual(self.bot.send_message.await_args.args[0], 8)
+        self.assertEqual((self.panel.guests.senders, self.panel.guests.outbox), ({}, {}))
 
     async def test_rejects_unsafe_sandbox(self):
         await self.panel.update(msg("/grant 8"))

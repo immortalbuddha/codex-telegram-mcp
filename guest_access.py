@@ -9,6 +9,9 @@ from pathlib import Path
 from aiogram.exceptions import TelegramAPIError
 
 import telegram_bridge as tg
+from agent_icons import TRANSIENT
+
+OUTBOX = 20  # Больше неотправленных сообщений одному человеку не копим.
 
 
 @dataclass
@@ -22,6 +25,8 @@ class Guests:
     def __init__(self, main):
         self.owner, self.bot, self.rpc = main.owner, main.bot, main.codex
         self.dialogs: dict[int, Dialog] = {}
+        self.outbox: dict[int, list[str]] = {}
+        self.senders: dict[int, asyncio.Task] = {}
         self.path = tg.STATE / f"guests-{int(self.bot.id)}-{self.owner}.json"
         try:
             ids = json.loads(self.path.read_bytes())
@@ -66,6 +71,9 @@ class Guests:
         return f"Доступ для {uid} закрыт." + ("" if stopped else " Проверь на ПК, остановилась ли задача.")
 
     async def disconnect(self, uid):
+        self.outbox.pop(uid, None)
+        if sender := self.senders.pop(uid, None):
+            sender.cancel()
         dialog = self.dialogs.pop(uid, None)
         if not dialog:
             return True
@@ -79,14 +87,32 @@ class Guests:
         return True
 
     async def close(self):
-        await asyncio.gather(*(self.disconnect(uid) for uid in list(self.dialogs)))
+        senders = list(self.senders.values())
+        if senders:
+            await asyncio.wait(senders, timeout=5)
+        await asyncio.gather(*(self.disconnect(uid) for uid in {*self.dialogs, *self.senders}))
+        await asyncio.gather(*senders, return_exceptions=True)
 
     async def say(self, uid, text):
+        # Отправка идёт отдельно. Лимит Telegram в чате гостя не должен задерживать владельца и других гостей.
+        box = self.outbox.setdefault(uid, [])
+        if len(box) < OUTBOX:
+            box.append(text)
+        if uid not in self.senders:
+            self.senders[uid] = asyncio.create_task(self.send(uid))
+
+    async def send(self, uid):
         try:
-            await tg.deliver(self.bot, uid, text, claude=False)
-        except (TelegramAPIError, TimeoutError):
-            # Блокировка бота гостем не должна оборвать работу владельца.
-            pass
+            while box := self.outbox.get(uid):
+                try:
+                    await tg.deliver(self.bot, uid, box.pop(0), claude=False)
+                except (*TRANSIENT, TelegramAPIError, TimeoutError):
+                    # Блокировка бота гостем не должна оборвать работу владельца.
+                    pass
+        finally:
+            if self.senders.get(uid) is asyncio.current_task():
+                del self.senders[uid]
+                self.outbox.pop(uid, None)
 
     async def start(self, cwd):
         config = (await self.rpc.call("config/read", {"cwd": str(cwd)}))["config"]
