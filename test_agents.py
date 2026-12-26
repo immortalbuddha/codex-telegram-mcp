@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock, patch
 
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+
 import agents
 import agent_icons
 import claude_live
@@ -127,6 +129,42 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         for call in self.bot.send_message.await_args_list:
             self.assertTrue(call.args[1].startswith("✨ Д"))
             self.assertEqual(call.kwargs["entities"][0].custom_emoji_id, agent_icons.icon_id("logo"))
+
+    async def test_answer_and_approval_survive_telegram_failure(self):
+        self.chat.turn = "t"
+        self.panel.states["codex"].start("t", 100)
+        failures = [TelegramNetworkError(method=None, message="test"),
+                    TelegramRetryAfter(method=None, message="test", retry_after=7)]
+        for event in ({"method": "item/completed", "params": {"threadId": "main", "turnId": "t",
+                          "item": {"type": "agentMessage", "phase": "final_answer", "text": "Результат"}}},
+                      {"method": "item/commandExecution/requestApproval", "id": 5,
+                       "params": {"threadId": "main", "turnId": "t", "command": "Результат"}}):
+            self.bot.send_message.reset_mock()
+            self.bot.send_message.side_effect = [*failures, Obj(message_id=20)]
+            with patch.object(asyncio, "sleep", new_callable=AsyncMock) as sleep:
+                await self.panel.event(event)
+            self.assertEqual(self.bot.send_message.await_count, 3)
+            self.assertIn("Результат", self.bot.send_message.await_args.args[1])
+            self.assertEqual([x.args[0] for x in sleep.await_args_list], [5, 7])
+        self.assertEqual(next(iter(self.chat.buttons.values()))[:2], (5, 20))
+
+    async def test_long_outage_and_panel_refresh_are_not_retried_forever(self):
+        error = TelegramNetworkError(method=None, message="test")
+        self.bot.send_message.side_effect = self.bot.edit_message_text.side_effect = error
+        with patch.object(asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            with self.assertRaises(TelegramNetworkError):
+                await self.panel.dashboard(edit=15)
+            sleep.assert_not_awaited()
+            with patch.object(agent_icons.time, "monotonic", side_effect=[0, 100, 400]):
+                with self.assertRaises(TelegramNetworkError):
+                    await self.panel.say("Ответ")
+            sleep.assert_awaited_once()
+
+    async def test_new_dialog_skips_taken_name(self):
+        self.rpc.call.return_value = {"thread": {"id": "x"}, "sandbox": {"type": "workspaceWrite"}, "cwd": str(tg.DESKTOP)}
+        await self.panel.update(msg("/agent codex3 codex"))
+        await self.panel.update(msg("/new"))
+        self.assertEqual(self.panel.selected, "codex4")
 
     async def test_separate_codex_agent_receives_only_its_events(self):
         self.rpc.call.side_effect = [
@@ -382,6 +420,26 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         event = self.rpc.events.get_nowait()
         self.assertFalse(event["ok"])
         self.assertNotIn("personal", event["answer"])
+
+    async def test_service_rows_do_not_interrupt_live_reply(self):
+        # Так Claude Code записывает содержимое скилла, данные картинки и итог сжатия контекста.
+        service = [dict(isMeta=True, sourceToolUseID="tool", message={"content": [{"type": "text", "text": "skill"}]}),
+                   dict(isMeta=True, message={"content": "[Image: original 10x10]"}),
+                   dict(isCompactSummary=True, message={"content": "summary"})]
+        def rows(*extra):
+            file = Path(tempfile.mkdtemp()) / "session.jsonl"
+            items = [dict(type="user", isMeta=True, origin={"kind": "peer"}, message={"content": "[Telegram abc]"}),
+                     *(dict(type="user", **r) for r in extra),
+                     dict(type="assistant", message={"content": [{"type": "text", "text": "finish"}], "stop_reason": "end_turn"})]
+            file.write_text("".join(json.dumps(dict(r, sessionId="first")) + "\n" for r in items), "utf8")
+            return file
+        agent = self.panel.claudes["claude"]
+        await agent.watch(self.window, rows(*service), 0, "abc")
+        self.assertEqual(self.rpc.events.get_nowait()["answer"], "finish")
+        for kind in ("peer", "channel"):
+            foreign = dict(isMeta=True, origin={"kind": kind}, message={"content": "other task"})
+            await agent.watch(self.window, rows(foreign), 0, "abc")
+            self.assertFalse(self.rpc.events.get_nowait()["ok"])
 
     async def test_parallel_claude_and_codex_with_usage_and_resume(self):
         await self.panel.update(msg("/agent second claude"))

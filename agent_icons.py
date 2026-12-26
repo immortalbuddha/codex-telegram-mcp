@@ -1,6 +1,13 @@
 """Пары значков из act_codex_by_userbotgame и act_claude_by_userbotgame."""
-from aiogram.exceptions import TelegramBadRequest
+import asyncio
+import time
+
+from aiogram.exceptions import (ClientDecodeError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter,
+                                TelegramServerError)
 from aiogram.types import MessageEntity
+
+# Временные сбои. При ответе 502 Telegram может прислать HTML вместо JSON.
+TRANSIENT = (TelegramNetworkError, TelegramRetryAfter, TelegramServerError, ClientDecodeError)
 
 # Обычный эмодзи, Codex, Claude. В обоих наборах первый значок служит логотипом.
 ICONS = {
@@ -57,8 +64,18 @@ async def send(bot, chat, parts, markup=None, edit=None):
         if edit is None:
             return await bot.send_message(chat, text, **options)
         return await bot.edit_message_text(text, chat_id=chat, message_id=edit, **options)
+    async def retry():
+        # Codex не повторит событие. Без новой попытки ответ или запрос доступа потеряется.
+        deadline = time.monotonic() + 300
+        while True:
+            try:
+                return await publish()
+            except TRANSIENT as exc:
+                if edit is not None or time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(getattr(exc, "retry_after", 5))
     try:
-        return await publish()
+        return await retry()
     except TelegramBadRequest as exc:
         if not any(word in str(exc).lower() for word in ("emoji", "premium", "entity", "entities", "document_invalid")):
             raise
@@ -67,4 +84,4 @@ async def send(bot, chat, parts, markup=None, edit=None):
             rows = [[b.model_copy(update={"icon_custom_emoji_id": None}) for b in row]
                     for row in markup.inline_keyboard]
             markup = markup.model_copy(update={"inline_keyboard": rows})
-        return await publish()
+        return await retry()

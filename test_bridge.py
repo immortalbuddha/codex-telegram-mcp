@@ -415,6 +415,21 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result), 3)
         self.assertNotIn("hidden", "".join(result))
 
+    def test_filter_hides_whole_private_key_and_keeps_ordinary_names(self):
+        for text in ("git checkout task-fix-login-page-bug", "disk-cleanup-utility-tests.md"):
+            self.assertEqual(tg.clean(text), text)
+        self.assertNotIn("abcdef", tg.clean("OPENAI=sk-" + "abcdef" * 4))
+        header = "PRIVATE KEY-----"
+        key = f"до\n-----BEGIN RSA {header}\nMIIEbody\nline\n-----END RSA {header}\nпосле"
+        self.assertEqual(tg.clean(key), "до\n[скрыто]\nпосле")
+
+    async def test_blank_text_does_not_block_file(self):
+        with patch.object(tg, "DESKTOP", Path.cwd()):
+            await tg.deliver(self.bot, 7, " \n", ["README.md"])
+        self.bot.send_message.assert_not_called()
+        self.bot.send_document.assert_awaited_once()
+        self.assertEqual(list(tg.chunks("a\n ")), ["a\n "])
+
     def test_mcp(self):
         requests = [{"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-06-18"}},
                     {"jsonrpc":"2.0", "method":"notifications/initialized"}, {"jsonrpc":"2.0","id":2,"method":"tools/list"}]

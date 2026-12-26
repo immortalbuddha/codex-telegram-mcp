@@ -171,12 +171,14 @@ class LiveClaude:
                 msg = row.get("message") or {}
                 content = msg.get("content", "")
                 if row.get("type") == "user":
+                    # Скиллы, картинки и сжатие контекста Claude записывает служебными строками user.
+                    service = row.get("isCompactSummary") or (row.get("isMeta") and not row.get("origin"))
                     if ((row.get("origin") or {}).get("kind") == "peer" and isinstance(content, str)
                             and f"[Telegram {marker}]" in content):
                         seen = True
                         self.state.step = "Claude принял задачу на ПК"
-                    elif seen and not (isinstance(content, list) and content and
-                                       all(b.get("type") == "tool_result" for b in content)):
+                    elif seen and not service and not (isinstance(content, list) and content and
+                                                       all(b.get("type") == "tool_result" for b in content)):
                         raise RuntimeError("В окне появилась другая задача. Проверь ответ на ПК.")
                 if not seen or row.get("type") != "assistant":
                     continue

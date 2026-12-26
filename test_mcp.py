@@ -9,12 +9,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from aiogram.exceptions import ClientDecodeError, TelegramServerError
+from aiohttp import ClientPayloadError
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 import install
 import telegram_mcp as server
-from test_bridge import msg
+from test_bridge import click, msg
 
 
 class ReceiverTests(unittest.IsolatedAsyncioTestCase):
@@ -136,6 +138,66 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Выбран test", chat.bot.send_message.await_args_list[1].args[1])
         self.assertEqual([x.kwargs["offset"] for x in chat.bot.get_updates.await_args_list], [None, 2, 2, 3])
         chat.codex.call.assert_not_called()
+
+    async def test_telegram_server_failure_keeps_agents(self):
+        for error in (TelegramServerError(method=None, message="Bad Gateway"),
+                      ClientDecodeError("Failed to decode object", ValueError(), "<html>")):
+            self.receiver = server.Receiver()
+            chat = self.channel([self.update(1, "/agent test claude")], error,
+                                [self.update(2, "/status")], [self.update(3, "/off")])
+            with patch.object(server.asyncio, "sleep", new_callable=AsyncMock):
+                await self.receiver.receive(chat, 99, 100)
+            self.assertIn("Выбран test", chat.bot.send_message.await_args_list[1].args[1])
+
+    async def test_buttons_of_previous_session_get_an_answer(self):
+        def press(number, date):
+            update = click("refresh")
+            update.update_id, update.callback_query.message.date = number, date
+            return update
+        old = datetime.fromtimestamp(50, UTC)
+        # У недоступного сообщения Telegram присылает date=0 вместо даты.
+        chat = self.channel([press(1, 0), press(2, old)], [self.update(3, "/status")], [press(4, old)],
+                            [self.update(5, "/off")])
+        await self.receiver.receive(chat, 99, 100)
+        self.assertEqual([x.kwargs["offset"] for x in chat.bot.get_updates.await_args_list], [None, 3, 4, 5])
+        answers = [x.kwargs.get("text") for x in chat.bot.answer_callback_query.await_args_list]
+        self.assertEqual(len(answers), 3)
+        self.assertTrue(all("/status" in text for text in answers[:2]))
+        chat.bot.edit_message_text.assert_awaited_once()
+
+    async def test_expired_button_does_not_stop_receiver(self):
+        update = click("refresh")
+        update.update_id, update.callback_query.message.date = 1, 0
+        chat = self.channel([update], [self.update(2, "/off")])
+        chat.bot.answer_callback_query.side_effect = server.TelegramBadRequest(method=None, message="query is too old")
+        await self.receiver.receive(chat, 99, 100)
+        self.assertEqual(self.receiver.offset, 3)
+
+    async def test_lost_codex_connection_does_not_replay_command(self):
+        chat = self.channel([self.update(1, "one")], [self.update(2, "/off")])
+        chat.codex.call.side_effect = ConnectionError()
+        await self.receiver.receive(chat, 99, 100)
+        chat.codex.call.assert_awaited_once()
+        self.assertEqual(chat.bot.get_updates.await_args.kwargs["offset"], 2)
+        self.assertIn("/status", chat.bot.send_message.await_args_list[0].args[1])
+
+    async def test_unexpected_failure_does_not_replay_command(self):
+        chat = self.channel([self.update(1, "one")])
+        chat.codex.call.side_effect = LookupError()
+        with self.assertRaises(LookupError):
+            await self.receiver.receive(chat, 99, 100)
+        self.assertEqual(self.receiver.offset, 2)
+
+    async def test_broken_attachment_download_keeps_session(self):
+        for error in (ClientPayloadError(), TimeoutError()):
+            self.receiver = server.Receiver()
+            photo = self.update(1, None)
+            photo.message.photo = [SimpleNamespace(file_size=5)]
+            chat = self.channel([photo], [self.update(2, "/off")])
+            chat.bot.download.side_effect = error
+            await self.receiver.receive(chat, 99, 100)
+            self.assertIn("вложение", chat.bot.send_message.await_args_list[0].args[1])
+            self.assertEqual(self.receiver.offset, 3)
 
     async def test_failure_in_one_agent_does_not_restart_the_others(self):
         chat = self.channel([self.update(1, "/agent test claude"), self.update(2, "/codex Пример")],

@@ -150,8 +150,7 @@ def install(home: Path, *, bundled=False) -> None:
         if (path.read_bytes() if path.exists() else None) != old:
             raise RuntimeError("Файл изменился во время установки.")
         stage = path.with_suffix(path.suffix + ".mcp-stage")
-        with stage.open("xb") as file:
-            file.write(new)
+        stage.write_bytes(new)
         stage.replace(path)
         if path.read_bytes() != new:
             raise OSError("Не удалось проверить обновление.")

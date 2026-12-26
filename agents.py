@@ -6,6 +6,7 @@ import re
 import secrets
 import subprocess
 import time
+from itertools import count
 from pathlib import Path
 
 from aiogram.exceptions import TelegramBadRequest
@@ -577,7 +578,8 @@ class Panel:
             return True
         if command in ("/agent", "/new"):
             if command == "/new":
-                arg = f"codex{len(self.states)} codex"
+                number = next(n for n in count(len(self.states)) if f"codex{n}" not in self.states)
+                arg = f"codex{number} codex"
             await self.create(arg)
             return True
         if command == "/stop":

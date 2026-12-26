@@ -6,7 +6,7 @@ import msvcrt
 import sys
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I
 import telegram_bridge as tg
+from agent_icons import TRANSIENT
 from agents import Panel
 
 RETRY = 2
@@ -154,7 +155,7 @@ class Receiver:
             while True:
                 try:
                     return await self.poll(panel, pid, started)
-                except (TelegramNetworkError, TelegramRetryAfter) as exc:
+                except TRANSIENT as exc:
                     self.state = "limited" if isinstance(exc, TelegramRetryAfter) else "network"
                     await asyncio.sleep(getattr(exc, "retry_after", 5))
         finally:
@@ -190,33 +191,34 @@ class Receiver:
             previous = self.offset
             for update in updates:
                 message = tg.private_message(update)
-                if message and message.date.timestamp() < started:
+                callback = update.callback_query
+                # A button press has no time of its own, and an inaccessible message has date=0.
+                if message and not callback and message.date.timestamp() < started:
                     continue
                 if message:
                     if message.chat.id == chat.owner and self.subscribed != channel:
-                        if update.callback_query:
+                        if callback:
+                            with suppress(TelegramBadRequest):
+                                await chat.bot.answer_callback_query(
+                                    callback.id, text="Панель устарела. Отправь /status.")
+                            self.offset = update.update_id + 1
                             continue
                         if not chat.codex.first_pending and chat.codex.thread == chat.codex.cli:
                             chat.turn = await chat.codex.resume_cli(chat.codex.cli)
                         panel.sync_main()
                         self.subscribed = channel
                     await self.check(chat, pid)
+                    # A turn may have started before its notification failed. Never replay a command.
+                    self.offset = update.update_id + 1
+                    self.publish("polling")
                     try:
                         if not await panel.update(update):
-                            self.offset = update.update_id + 1
                             self.publish("off")
                             return
                     except ValueError:
-                        await chat.say("Не удалось прочитать вложение. Проверь формат и размер до 20 МБ.")
-                    except (RuntimeError, TelegramBadRequest):
-                        self.offset = update.update_id + 1
-                        self.publish("polling")
+                        await chat.say("Не удалось получить вложение. Проверь, что оно не больше 20 МБ, и отправь ещё раз.")
+                    except (RuntimeError, ConnectionError, TelegramBadRequest):
                         await panel.say("Команда не прошла. Проверь состояние агентов через /status.")
-                    except (TelegramNetworkError, TelegramRetryAfter, TimeoutError):
-                        # A turn may have started before its notification failed. Never replay a command.
-                        self.offset = update.update_id + 1
-                        self.publish("retry")
-                        raise
                 self.offset = update.update_id + 1
                 self.publish("polling")
             if updates and previous == self.offset:
@@ -281,7 +283,7 @@ async def lifespan(_: Server) -> AsyncIterator[None]:
                 await asyncio.gather(task, return_exceptions=True)
 
 
-app = Server("telegram_mcp", version="2.3.0", lifespan=lifespan)
+app = Server("telegram_mcp", version="2.3.1", lifespan=lifespan)
 
 
 @app.list_tools()
