@@ -11,8 +11,8 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
-MODULES = ("agent_icons.py", "markdown_text.py", "telegram_bridge.py", "claude_live.py", "guest_access.py", "agents.py",
-           "telegram_mcp.py")
+MODULES = ("agent_icons.py", "markdown_text.py", "topics.py", "telegram_bridge.py", "claude_live.py", "autostart.py",
+           "guest_access.py", "agents.py", "telegram_mcp.py")
 FOLDERS = """# Папки, в которых бот работает с Codex и Claude. Рабочий стол разрешён всегда.
 # Папку, где ты открыл окно Codex или Claude, бот добавляет сюда сам.
 """

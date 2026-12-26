@@ -19,6 +19,10 @@ HOME = Path.home() / ".claude"
 EXE = Path(os.environ["APPDATA"]) / "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
 
 
+class Busy(OSError):
+    """Окно занято. Сообщение ещё не передано, его можно отправить позже."""
+
+
 @dataclass(frozen=True)
 class Window:
     pid: int
@@ -28,6 +32,8 @@ class Window:
     domain: str
     pipe: str
     status: str = field(compare=False)
+    waiting: str = field(default="", compare=False)  # Чего Claude ждёт от владельца при status=waiting.
+    since: int = field(default=0, compare=False)
 
     def history(self):
         projects = HOME / "projects"
@@ -54,7 +60,8 @@ def current(pid):
         if not tg.open_folder(cwd) or not cwd.is_dir():
             return None
         return Window(pid, str(uuid.UUID(row["sessionId"])), cwd, start, row["pidDomain"],
-                      row.get("messagingSocketPath") or "", row.get("status", ""))
+                      row.get("messagingSocketPath") or "", row.get("status", ""),
+                      str(row.get("waitingFor") or ""), int(row.get("statusUpdatedAt") or 0))
     except (OSError, ValueError, TypeError, KeyError, psutil.Error):
         return None
 
@@ -78,8 +85,10 @@ def post(window, marker, text):
         if not ctypes.windll.kernel32.GetNamedPipeServerProcessId(handle, ctypes.byref(pid)) or pid.value != window.pid:
             raise OSError()
         active = current(window.pid)
-        if active != window or active.status != "idle":
+        if active != window:
             raise OSError()
+        if active.status != "idle":
+            raise Busy()
         for path in (HOME / "sessions").glob(f"{window.pid}.*.key"):
             if path.is_symlink() or path.stat().st_size > 2048:
                 continue
@@ -109,6 +118,7 @@ class LiveClaude:
         self.state, self.events = state, events
         self.window = self.worker = None
         self.launched = None
+        self.waiting, self.waiting_since, self.alerted = "", 0, None
         self.model = "claude-opus-5-6"
         self.effort = None
 
@@ -130,8 +140,8 @@ class LiveClaude:
         return None
 
     def bind(self, window):
-        if window != self.window:
-            self.window = window
+        previous, self.window = self.window, window  # Статус окна не участвует в сравнении, но нужен свежий.
+        if window != previous:
             self.state.cwd = window.cwd
             self.state.started = self.state.ended = None
             self.state.total = self.state.cached = self.state.base = None
@@ -151,7 +161,7 @@ class LiveClaude:
         self.worker = asyncio.create_task(self.watch(w, file, offset, marker))
 
     async def watch(self, w, file, offset, marker):
-        result = {"claude": "claude", "turn": marker, "ok": False}
+        result = {"claude": self.state.name, "turn": marker, "ok": False}
         try:
             result["answer"] = await self.read(w, file, offset, marker)
             result["ok"] = True

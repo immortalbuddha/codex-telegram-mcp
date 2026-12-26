@@ -1,6 +1,7 @@
 """Пары значков из act_codex_by_userbotgame и act_claude_by_userbotgame."""
 import asyncio
 import time
+from contextvars import ContextVar
 
 from aiogram.exceptions import (ClientDecodeError, TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter,
                                 TelegramServerError)
@@ -8,6 +9,10 @@ from aiogram.types import MessageEntity
 
 # Временные сбои. При ответе 502 Telegram может прислать HTML вместо JSON.
 TRANSIENT = (TelegramNetworkError, TelegramRetryAfter, TelegramServerError, ClientDecodeError)
+
+# Тема личного чата, в которую уходят сообщения. None означает общий чат.
+TOPIC = ContextVar("topic", default=None)
+LOST = set()  # Темы, которых больше нет в Telegram.
 
 # Обычный эмодзи, Codex, Claude. В обоих наборах первый значок служит логотипом.
 ICONS = {
@@ -34,6 +39,10 @@ ICONS = {
     "web": ("🌐", "5294226218059626133", "5294074021598508546"),
     "plan": ("💡", "5294534089905321712", "5294430937675772573"),
 }
+
+
+def place():
+    return {"message_thread_id": TOPIC.get()} if TOPIC.get() else {}
 
 
 def icon_id(action, claude=False):
@@ -66,7 +75,14 @@ async def send(bot, chat, parts, markup=None, edit=None, formatting=()):
     async def publish():
         options = dict(entities=entities, reply_markup=markup, disable_web_page_preview=True)
         if edit is None:
-            return await bot.send_message(chat, text, **options)
+            try:
+                return await bot.send_message(chat, text, **options, **place())
+            except TelegramBadRequest as exc:
+                if not place() or not any(word in str(exc).lower() for word in ("thread not found", "topic")):
+                    raise
+                LOST.add(TOPIC.get())
+                TOPIC.set(None)  # Тему удалили. Ответ важнее места, отправляем в общий чат.
+                return await bot.send_message(chat, text, **options)
         return await bot.edit_message_text(text, chat_id=chat, message_id=edit, **options)
     async def retry():
         # Codex не повторит событие. Без новой попытки ответ или запрос доступа потеряется.
