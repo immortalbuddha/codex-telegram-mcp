@@ -30,7 +30,7 @@ HINTS = {
     "starting": "Запускаю приём сообщений.",
     "standby": "Другая копия держит блокировку. Жду её освобождения.",
     "claude": "Бот занят Claude. Подключусь, когда он освободится.",
-    "waiting_cli": "Оставь одно окно Codex CLI в папке на рабочем столе.",
+    "waiting_cli": "Оставь одно окно Codex CLI на рабочем столе или в папке из folders.txt.",
     "connecting": "Подключаюсь к открытому диалогу Codex.",
     "polling": "Ожидаю ответ Telegram.",
     "conflict": "Останови другой приёмник этого бота или проверь вебхук.",
@@ -56,6 +56,7 @@ class Receiver:
         self.offset: int | None = None
         self.subscribed: tuple[int, str] | None = None
         self.marker = tg.STATE / "receiver.status"
+        self.clean_at = 0.0
 
     def publish(self, state: str) -> None:
         # Only the lock holder writes. No message contents, user IDs or credentials.
@@ -168,6 +169,9 @@ class Receiver:
         channel = (pid, chat.codex.cli)
         while True:
             await self.check(chat, pid)
+            if time.monotonic() >= self.clean_at:
+                tg.clean_inbox()
+                self.clean_at = time.monotonic() + 86400
             pending = asyncio.create_task(chat.bot.get_updates(
                 offset=self.offset, timeout=3, request_timeout=12, allowed_updates=[]))
             try:
@@ -236,7 +240,7 @@ class Arguments(BaseModel):
 class Send(Arguments):
     text: str = Field("", max_length=40000, description="Текст сообщения, например «Отчёт готов».")
     files: list[Annotated[str, Field(min_length=1, max_length=1024)]] = Field(
-        default_factory=list, max_length=5, description="Файлы с рабочего стола, например Reports/result.pdf.")
+        default_factory=list, max_length=5, description="Файлы из разрешённых папок. Полный путь или путь от рабочего стола, например Reports/result.pdf.")
 
     @model_validator(mode="after")
     def not_empty(self) -> "Send":
@@ -283,7 +287,7 @@ async def lifespan(_: Server) -> AsyncIterator[None]:
                 await asyncio.gather(task, return_exceptions=True)
 
 
-app = Server("telegram_mcp", version="2.3.1", lifespan=lifespan)
+app = Server("telegram_mcp", version="2.4.0", lifespan=lifespan)
 
 
 @app.list_tools()
@@ -324,7 +328,7 @@ async def invoke(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
     except TelegramNetworkError:
         return result("Нет ответа от Telegram. Проверь чат перед повторной отправкой.")
     except (OSError, ValueError, KeyError):
-        return result("Проверь настройки владельца, путь, формат и размер файла на рабочем столе.")
+        return result("Проверь длину текста, настройки владельца, путь, формат и размер файла. Файл должен лежать в разрешённой папке.")
     except Exception:
         return result("Telegram не подтвердил операцию. Проверь доступ к боту и номер сообщения.")
 

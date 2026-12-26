@@ -11,6 +11,13 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
+MODULES = ("agent_icons.py", "markdown_text.py", "telegram_bridge.py", "claude_live.py", "guest_access.py", "agents.py",
+           "telegram_mcp.py")
+FOLDERS = """# Папки, в которых бот работает с Codex и Claude. Рабочий стол разрешён всегда.
+# Добавь полный путь отдельной строкой без решётки, например
+# E:\\Code
+"""
+
 
 async def pair(bot):
     from telegram_bridge import forwarded, private_message
@@ -118,7 +125,7 @@ def install(home: Path, *, bundled=False) -> None:
     existing = (any((root / name).is_file() for name in ("telegram_mcp.py", "telegram_bridge.py"))
                 and (legacy / "access.json").is_file() and (legacy / ".env").is_file())
     modules = []
-    for name in ("agent_icons.py", "telegram_bridge.py", "claude_live.py", "guest_access.py", "agents.py", "telegram_mcp.py"):
+    for name in MODULES:
         path = root / name
         modules.append((path, path.read_bytes() if path.exists() else None, (source / name).read_bytes()))
     python = Path(sys.executable) if bundled else root / "venv-mcp/Scripts/python.exe"
@@ -137,6 +144,8 @@ def install(home: Path, *, bundled=False) -> None:
             subprocess.run([python, "-I", "-B", "-X", "utf8", source / "install.py", "--pair"], check=True)
         if not (root / "bot.dat").exists():
             raise RuntimeError("Не удалось привязать бота.")
+    if not (root / "folders.txt").exists():
+        (root / "folders.txt").write_text(FOLDERS, encoding="utf-8")
     for path, old, new in [*modules, (config, previous, updated)]:
         if old == new:
             continue
@@ -170,4 +179,4 @@ if __name__ == "__main__":
     except Exception as exc:
         raise SystemExit(f"Установка не завершена ({type(exc).__name__}). Проверь доступ к .codex и раздел telegram в config.toml.")
     if "--pair" not in sys.argv:
-        print("Telegram MCP установлен. Переоткрой Codex CLI в папке на рабочем столе и отправь боту /status.")
+        print("Telegram MCP установлен. Переоткрой Codex CLI в папке на рабочем столе и отправь боту /status. Другие папки можно добавить в .codex\\telegram\\folders.txt.")

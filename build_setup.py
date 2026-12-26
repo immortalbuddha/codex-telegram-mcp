@@ -9,9 +9,9 @@ import zipfile
 from pathlib import Path
 
 
-VERSION = "3.14.11"
-SHA256 = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
-FILES = ("install.py", "agent_icons.py", "agents.py", "guest_access.py", "telegram_mcp.py",
+VERSION = "3.15.3"
+SHA256 = "7a81e95e5d28752c0a22b3eb6511738ce22749c78d58785bcd41678477b1be50"
+FILES = ("install.py", "agent_icons.py", "markdown_text.py", "agents.py", "guest_access.py", "telegram_mcp.py",
          "telegram_bridge.py", "claude_live.py")
 
 
@@ -23,9 +23,9 @@ def prepare(build):
         raise ValueError("Не совпала контрольная сумма Python.")
     with zipfile.ZipFile(package) as z:
         z.extractall(root)
-    (root / "python314._pth").write_text("python314.zip\n.\nLib\\site-packages\nimport site\n", "ascii")
+    (root / "python315._pth").write_text("python315.zip\n.\nLib\\site-packages\nimport site\n", "ascii")
     subprocess.run([sys.executable, "-I", "-m", "pip", "--isolated", "install", "--no-compile",
-                    "--python-version", "3.14", "--platform", "win_amd64", "--implementation", "cp",
+                    "--python-version", "3.15", "--platform", "win_amd64", "--implementation", "cp",
                     "--only-binary=:all:", "--ignore-installed", "--target", root / "Lib/site-packages",
                     "-r", "requirements.txt"], check=True)
 

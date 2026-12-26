@@ -41,6 +41,19 @@ class FirstInstallTests(unittest.TestCase):
         self.assertEqual((root / "agents.py").read_bytes(), Path("agents.py").read_bytes())
         self.assertFalse(list(root.glob("*.mcp-stage")))
 
+    def test_folder_list_is_created_once_and_kept(self):
+        home = Path(tempfile.mkdtemp())
+        root = home / ".codex/telegram"
+        root.mkdir(parents=True)
+        (root / "bot.dat").write_bytes(b"already paired")
+        with patch.object(install.subprocess, "run"):
+            install.install(home, bundled=True)
+            with patch.object(tg, "STATE", root):
+                self.assertEqual(tg.folders(), [tg.DESKTOP.resolve()])
+            (root / "folders.txt").write_text("E:\\Code", "utf-8")
+            install.install(home, bundled=True)
+        self.assertEqual((root / "folders.txt").read_text("utf-8"), "E:\\Code")
+
     def test_create_and_update(self):
         root = Path("C:/Users/Test User/.codex/telegram")
         for src in (b"", b"model = 'keep'\n", b"[features]\nother = true\n",

@@ -51,7 +51,7 @@ def current(pid):
                 (process.create_time() + 11644473600) * 10_000_000 - int(start)) > 10000:
             return None
         cwd = Path(row["cwd"]).resolve()
-        if not tg.desktop_folder(cwd) or not cwd.is_dir():
+        if not tg.allowed_folder(cwd) or not cwd.is_dir():
             return None
         return Window(pid, str(uuid.UUID(row["sessionId"])), cwd, start, row["pidDomain"],
                       row.get("messagingSocketPath") or "", row.get("status", ""))
@@ -113,7 +113,7 @@ class LiveClaude:
         self.effort = None
 
     async def launch(self, cwd):
-        if not tg.desktop_folder(cwd) or not cwd.is_dir():
+        if not tg.allowed_folder(cwd) or not cwd.is_dir():
             raise OSError()
         if not self.launched or self.launched.poll() is not None:
             args = [str(EXE), "--model", self.model]

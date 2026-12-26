@@ -57,8 +57,12 @@ def decorate(parts):
     return text, entities
 
 
-async def send(bot, chat, parts, markup=None, edit=None):
+async def send(bot, chat, parts, markup=None, edit=None, formatting=()):
     text, entities = decorate(parts)
+    # Разметка ответа отсчитывается от начала последней части.
+    shift = utf16(text) - utf16(parts[-1][2])
+    formatting = [e.model_copy(update={"offset": e.offset + shift}) for e in formatting]
+    entities += formatting
     async def publish():
         options = dict(entities=entities, reply_markup=markup, disable_web_page_preview=True)
         if edit is None:
@@ -79,9 +83,15 @@ async def send(bot, chat, parts, markup=None, edit=None):
     except TelegramBadRequest as exc:
         if not any(word in str(exc).lower() for word in ("emoji", "premium", "entity", "entities", "document_invalid")):
             raise
-        entities = None
+        entities = formatting or None
         if markup:
             rows = [[b.model_copy(update={"icon_custom_emoji_id": None}) for b in row]
                     for row in markup.inline_keyboard]
             markup = markup.model_copy(update={"inline_keyboard": rows})
-        return await retry()
+        try:
+            return await retry()
+        except TelegramBadRequest:
+            if not formatting:
+                raise
+            entities = None
+            return await retry()

@@ -1,8 +1,9 @@
 import asyncio
-import io
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -204,8 +205,15 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             finally:
                 stopped.set()
 
-        data = b'{"method":"notifications/initialized"}\n' * 2
-        with patch.object(sys, "stdin", Obj(buffer=io.BytesIO(data))), patch.object(tg, "run", side_effect=listen) as run:
+        lines = [b'{"method":"notifications/initialized"}\n'] * 2
+        def readline():
+            if lines:
+                return lines.pop()
+            # Конец ввода приходит после запуска приёмника, как при закрытии Codex.
+            while not started.is_set():
+                time.sleep(.01)
+            return b""
+        with patch.object(sys, "stdin", Obj(buffer=Obj(readline=readline))), patch.object(tg, "run", side_effect=listen) as run:
             await tg.mcp()
         run.assert_awaited_once()
         self.assertTrue(started.is_set() and stopped.is_set())
@@ -284,8 +292,50 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         proc = Obj(pid=2, info={"name": "codex.exe"}, cmdline=lambda: ["codex.exe", "--yolo"])
         with patch("psutil.process_iter", return_value=[proc]):
             self.assertIsNone(tg.cli_pid())
-        self.assertFalse(tg.desktop_folder(tg.DESKTOP / ".codex"))
-        self.assertFalse(tg.desktop_folder(tg.DESKTOP.parent))
+        self.assertFalse(tg.allowed_folder(tg.DESKTOP / ".codex"))
+        self.assertFalse(tg.allowed_folder(tg.DESKTOP.parent))
+
+    async def test_folders_outside_desktop(self):
+        state, code = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()).resolve()
+        project = code / "Проект"
+        (project / ".hidden").mkdir(parents=True)
+        (project / "report.txt").write_text("текст", "utf-8")
+        with patch.object(tg, "STATE", state):
+            self.assertFalse(tg.allowed_folder(project))
+            (state / "folders.txt").write_text(f'# {tg.DESKTOP.parent}\nCode\n\n"{code}"\n', "utf-8-sig")
+            self.assertTrue(tg.allowed_folder(project))
+            self.assertTrue(tg.allowed_folder(tg.DESKTOP))
+            for path in (project / ".hidden", code.parent, tg.DESKTOP.parent, str(code) + "-other"):
+                self.assertFalse(tg.allowed_folder(path))
+            self.assertTrue(tg.cli_thread({"originator": "codex-tui", "cwd": str(project)}))
+            self.assertEqual(tg.attachment(str(project / "report.txt")), project / "report.txt")
+            with self.assertRaises(ValueError):
+                tg.attachment(str(state / "folders.txt"))
+
+    async def test_folder_with_bot_settings_is_never_allowed(self):
+        home = Path(tempfile.mkdtemp()).resolve()
+        state = home / ".codex/telegram"
+        (state / "inbox").mkdir(parents=True)
+        (home / "project").mkdir()
+        (state / "folders.txt").write_text(f"{home}\n{home.anchor}\n{state}\n{state / 'inbox'}\n", "utf-8")
+        with patch.object(tg, "STATE", state):
+            self.assertEqual(tg.folders(), [tg.DESKTOP.resolve()])
+            self.assertFalse(tg.allowed_folder(home / "project"))
+
+    def test_inbox_cleanup_removes_only_old_attachments(self):
+        state = Path(tempfile.mkdtemp())
+        with patch.object(tg, "STATE", state):
+            tg.clean_inbox()
+            inbox = state / "inbox"
+            inbox.mkdir()
+            old, fresh, own = (inbox / name for name in ("a" * 24 + ".jpg", "b" * 24 + ".pdf", "заметки.txt"))
+            for file in (old, fresh, own):
+                file.write_bytes(b"x")
+            for file, days in ((old, 15), (fresh, 13), (own, 400)):
+                stamp = time.time() - days * 86400
+                os.utime(file, (stamp, stamp))
+            tg.clean_inbox()
+        self.assertEqual({p.name for p in inbox.iterdir()}, {fresh.name, own.name})
 
     async def test_first_local_message_before_telegram_followup(self):
         self.server.cli = "tid"
@@ -355,7 +405,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         c.call = AsyncMock(side_effect=[
             {"thread": {"id": "cli-id"}, "sandbox": {"type": "workspaceWrite"}, "cwd": str(tg.DESKTOP)},
             {"data": [{"status": "inProgress", "id": "ongoing"}]}])
-        with patch.object(Path, "read_text", side_effect=AssertionError("stale cli.json")):
+        def read(path, *args, **kwargs):
+            self.assertNotEqual(path.name, "cli.json")
+            raise FileNotFoundError
+        with patch.object(Path, "read_text", read):
             self.assertEqual(await c.connect(), "ongoing")
         self.assertEqual(c.thread, "cli-id")
         self.assertEqual(c.call.await_args_list[0].args, ("thread/resume", {"threadId": "cli-id", "excludeTurns": True}))
@@ -411,7 +464,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             connect.assert_not_called()
 
     def test_long_text(self):
-        result = list(tg.chunks("API_KEY=hidden\n" + "я" * 8000))
+        result = [text for text, _ in tg.chunks("API_KEY=hidden\n" + "я" * 8000)]
         self.assertEqual(len(result), 3)
         self.assertNotIn("hidden", "".join(result))
 
@@ -428,7 +481,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await tg.deliver(self.bot, 7, " \n", ["README.md"])
         self.bot.send_message.assert_not_called()
         self.bot.send_document.assert_awaited_once()
-        self.assertEqual(list(tg.chunks("a\n ")), ["a\n "])
+        self.assertEqual(list(tg.chunks("a\n ")), [("a", [])])
 
     def test_mcp(self):
         requests = [{"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-06-18"}},

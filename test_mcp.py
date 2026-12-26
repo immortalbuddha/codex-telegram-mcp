@@ -231,6 +231,27 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.receiver.offset, 13)
         chat.codex.call.assert_awaited_once()
 
+    async def test_inbox_is_cleaned_on_start_and_once_a_day(self):
+        chat = self.channel([], [], [self.update(1, "/off")])
+        with patch.object(server.tg, "clean_inbox") as clean:
+            await self.receiver.receive(chat, 99, 100)
+            clean.assert_called_once()
+            self.receiver.clean_at -= 86401
+            await self.receiver.receive(self.channel([self.update(2, "/off")]), 99, 100)
+            self.assertEqual(clean.call_count, 2)
+
+    async def test_edit_formats_text_and_rejects_too_long(self):
+        with patch.object(server.tg, "telegram") as connect:
+            bot = connect.return_value.context.return_value.__aenter__.return_value
+            bot.edit_message_text = AsyncMock()
+            result = await server.invoke("edit", {"message_id": 15, "text": "**Готово**"})
+            self.assertFalse(result.isError)
+            self.assertEqual(bot.edit_message_text.await_args.args, ("Готово",))
+            self.assertEqual([e.type for e in bot.edit_message_text.await_args.kwargs["entities"]], ["bold"])
+            result = await server.invoke("edit", {"message_id": 15, "text": "🪙" * 2100})
+            self.assertTrue(result.isError)
+            bot.edit_message_text.assert_awaited_once()
+
     async def test_mcp_delivery_uses_owner_only(self):
         with patch.object(server.tg, "telegram") as connect:
             bot = connect.return_value.context.return_value.__aenter__.return_value

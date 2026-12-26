@@ -224,6 +224,42 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.panel.selected, "codex")
         self.rpc.call.assert_not_called()
 
+    async def test_agent_in_folder_outside_desktop(self):
+        state, code = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp()).resolve()
+        (code / "Demo481").mkdir()
+        (state / "folders.txt").write_text(str(code), "utf-8")
+        with patch.object(tg, "STATE", state):
+            await self.panel.update(msg("/agent first claude Demo481"))
+            await self.panel.update(msg(f"/agent second claude {code / 'Demo481'}"))
+            for value in (str(code.parent), str(code / ".."), code.drive + "Demo481"):
+                await self.panel.update(msg("/agent third claude " + value))
+        self.assertEqual({n: s.cwd for n, s in self.panel.states.items() if n in ("first", "second", "third")},
+                         {"first": code / "Demo481", "second": code / "Demo481"})
+
+    async def test_formatting_survives_denied_emoji(self):
+        self.bot.send_message.side_effect = [
+            agents.TelegramBadRequest(method=None, message="CUSTOM_EMOJI_INVALID"), Obj(message_id=7)]
+        await self.panel.say("Файл `run.py`")
+        first, second = (c.kwargs["entities"] for c in self.bot.send_message.await_args_list)
+        self.assertEqual([e.type for e in first], ["custom_emoji", "code"])
+        text = self.bot.send_message.await_args.args[1]
+        self.assertEqual([(e.type, text[e.offset:e.offset+e.length]) for e in second], [("code", "run.py")])
+
+    async def test_answer_is_sent_plain_when_formatting_is_denied(self):
+        denied = agents.TelegramBadRequest(method=None, message="ENTITY_INVALID")
+        self.bot.send_message.side_effect = [denied, denied, Obj(message_id=7)]
+        await self.panel.say("Файл `run.py`")
+        self.assertEqual(self.bot.send_message.await_args.args[1], "✨ Файл run.py")
+        self.assertIsNone(self.bot.send_message.await_args.kwargs["entities"])
+
+    async def test_label_of_agent_and_formatting_in_answer(self):
+        self.panel.add_claude("second", tg.DESKTOP)
+        self.panel.states["second"].start("t", 100)
+        await self.panel.event({"claude": "second", "turn": "t", "ok": True, "answer": "```py\nx = 1\n```"})
+        sent = self.bot.send_message.await_args
+        self.assertTrue(sent.args[1].startswith("✨ [second] x = 1\n\nГотово"))
+        self.assertEqual([e.type for e in sent.kwargs["entities"]], ["custom_emoji", "pre"])
+
     async def test_maximum_panel_fits_and_buttons_target_correct_agents(self):
         for i in range(6):
             self.panel.add_claude(f"agent{i}", tg.DESKTOP)
@@ -233,7 +269,7 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
             s.step = s.plan = s.note = "y" * 90
         await self.panel.dashboard(help_text=True)
         msg_args = self.bot.send_message.await_args
-        self.assertLess(len(msg_args.args[1]), 4096)
+        self.assertLess(agent_icons.utf16(msg_args.args[1]), 4096)
         buttons = [b.callback_data for row in msg_args.kwargs["reply_markup"].inline_keyboard for b in row]
         self.assertEqual(len([s for s in buttons if s.startswith("stop:")]), 8)
         self.assertTrue(all(len(s.encode()) <= 64 for s in buttons))

@@ -9,7 +9,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("2.3.1.0")]
+[assembly: AssemblyVersion("2.4.0.0")]
 [assembly: AssemblyProduct("Codex Telegram MCP")]
 
 sealed class Setup : Form
@@ -39,7 +39,7 @@ sealed class Setup : Form
 
     public Setup()
     {
-        Text = "Codex Telegram MCP  2.3";
+        Text = "Codex Telegram MCP  2.4";
         Font = new Font("Segoe UI", 10);
         BackColor = Color.White;
         ForeColor = Color.FromArgb(25, 38, 53);
@@ -98,7 +98,7 @@ sealed class Setup : Form
         using (var stream = typeof(Setup).Assembly.GetManifestResourceStream("payload.zip"))
         using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
             archive.ExtractToDirectory(root);
-        File.WriteAllText(Path.Combine(root, "installed.ok"), "2.3");
+        File.WriteAllText(Path.Combine(root, "installed.ok"), "2.4");
         return root;
     }
 
@@ -162,7 +162,7 @@ sealed class Setup : Form
             field.Clear();
             field.Visible = bar.Visible = link.Visible = false;
             title.Text = "Telegram MCP установлен";
-            info.Text = "Закрой окна Codex CLI. Открой одно окно в папке проекта на рабочем столе.";
+            info.Text = "Закрой окна Codex CLI. Открой одно окно в папке проекта на рабочем столе. Другие папки добавь в folders.txt.";
             detail.Text = "Отправь боту /status. Если появилась панель агентов, можно давать задачи.";
             next.Text = "Закрыть";
         } catch {

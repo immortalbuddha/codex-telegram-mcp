@@ -295,7 +295,7 @@ HELP = """Выбери агента кнопкой и напиши задачу.
 /status имя покажет одного агента.
 /model покажет модель для нового окна Claude.
 /effort покажет уровни выбранного агента. Например, /effort codex high или /effort claude xhigh.
-/agent имя codex папка или /agent имя claude папка создаст агента в проекте на рабочем столе. Например, /agent test claude Demo.
+/agent имя codex папка или /agent имя claude папка создаст агента в папке на рабочем столе или в другой разрешённой папке. Например, /agent test claude Demo.
 /access покажет гостей. Для доверенного друга используй /grant ID, для отзыва доступа /revoke ID. Свой номер друг узнает через /id.
 /to имя текст отправит задачу по имени.
 /stop имя остановит задачу. Для окна Claude на ПК остановится только передача ответа. Саму задачу прерви клавишей Esc на ПК.
@@ -351,8 +351,8 @@ class Panel:
         state = self.states[name] = Progress(name, "Claude Code", cwd)
         self.claudes[name] = Claude(state, self.main.codex.events)
 
-    async def say(self, text, *, claude=False):
-        await tg.deliver(self.bot, self.owner, text, claude=claude)
+    async def say(self, text, *, claude=False, label=""):
+        await tg.deliver(self.bot, self.owner, text, claude=claude, label=label)
 
     async def connect_claude(self, sid="", *, sending=False):
         agent = self.claudes["claude"]
@@ -401,11 +401,13 @@ class Panel:
         cwd = self.states["codex"].cwd
         if len(parts) == 3:
             path = Path(parts[2])
-            if path.anchor or ".." in path.parts or any(x.startswith(".") or ":" in x for x in path.parts):
-                return await self.say("Укажи папку относительно рабочего стола.")
-            cwd = (tg.DESKTOP / path).resolve()
-        if not tg.desktop_folder(cwd) or not cwd.is_dir():
-            return await self.say("Не нашёл такую папку на рабочем столе.")
+            inner = path.parts[1:] if path.is_absolute() else path.parts
+            if (path.anchor and not path.is_absolute()) or ".." in inner or any(x.startswith(".") or ":" in x for x in inner):
+                return await self.say("Укажи имя папки или полный путь к ней.")
+            found = [(root / path).resolve() for root in tg.folders()]
+            cwd = next((p for p in found if tg.allowed_folder(p) and p.is_dir()), None)
+        if not cwd or not tg.allowed_folder(cwd) or not cwd.is_dir():
+            return await self.say("Не нашёл такую папку среди разрешённых. Список на ПК в файле .codex\\telegram\\folders.txt.")
         if engine == "claude":
             self.add_claude(name, cwd)
         else:
@@ -614,8 +616,8 @@ class Panel:
                     bound = self.claudes[name].window
                     if not await self.connect_claude(bound.sid if bound else "", sending=True):
                         return True
-                if not tg.desktop_folder(state.cwd) or not state.cwd.is_dir():
-                    await self.say("Папка агента недоступна. Проверь проект на рабочем столе.", claude=True)
+                if not tg.allowed_folder(state.cwd) or not state.cwd.is_dir():
+                    await self.say("Папка агента недоступна. Проверь её на ПК.", claude=True)
                     return True
                 if tg.forwarded(msg):
                     prompt = (await tg.user_input(self.bot, msg))[0]["text"]
@@ -652,7 +654,7 @@ class Panel:
             answer = data.get("answer") or ("Готово." if data["ok"] else
                      "Claude Code не завершил задачу. Проверь вход в аккаунт и доступ к модели.")
             label = "" if state.name == "claude" else f"[{state.name}] "
-            await self.say(f"{label}{answer}\n\n{state.summary(time.time())}", claude=True)
+            await self.say(f"{answer}\n\n{state.summary(time.time())}", claude=True, label=label)
             return
         params = data.get("params") or {}
         if await self.guests.event(data):
