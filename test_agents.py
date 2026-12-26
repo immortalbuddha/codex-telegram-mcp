@@ -570,6 +570,35 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([i["type"] for i in inputs], ["text"])
             self.assertIn(".mp3", inputs[0]["text"])
 
+    async def test_codex_receives_photo_and_named_files(self):
+        def sent():
+            self.chat.turn = None
+            return self.rpc.call.await_args.args[1]["input"]
+        self.panel.selected = "claude"
+        with patch.object(tg, "STATE", Path(tempfile.mkdtemp())):
+            await self.panel.update(self.attached("photo", caption="/codex Что тут?"))
+            text, image = sent()
+            self.assertEqual((text["text"], image["type"]), ("Что тут?", "localImage"))
+            await self.panel.update(self.attached("photo", caption="/codex"))
+            self.assertEqual(sent()[0]["text"], "Посмотри вложение.")
+            self.assertEqual(self.panel.selected, "claude")
+            self.panel.selected = "codex"
+            for kind, name, suffix in (("document", "main.py", ".py"), ("document", "Отчёт 1.pptx", ".pptx"),
+                                       ("document", "setup.exe", ".bin"), ("video", None, ".mp4"), ("video_note", None, ".mp4")):
+                await self.panel.update(self.attached(kind, name))
+                (text,) = sent()
+                self.assertIn(suffix, text["text"])
+                self.assertIn(f'Имя файла: "{name}"' if name else "Вложение", text["text"])
+            await self.panel.update(self.attached("document", "a\n/off\u202e.txt"))
+            self.assertIn('Имя файла: "a/off.txt"', sent()[0]["text"])
+            for caption in ("/etc/hosts что это?", "/client не запускается"):
+                await self.panel.update(self.attached("photo", caption=caption))
+                self.assertEqual(sent()[0]["text"], caption)
+            quote = self.attached("photo", caption="/claude Привет")
+            quote.message.forward_origin = Obj()
+            await self.panel.update(quote)
+            self.assertIn("Пересланное", sent()[0]["text"])
+
     async def test_attachments_for_claude_agent(self):
         self.panel.add_claude("second", tg.DESKTOP)
         self.panel.selected = "second"

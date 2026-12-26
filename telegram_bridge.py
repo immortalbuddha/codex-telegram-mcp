@@ -33,6 +33,9 @@ STATE = Path.home() / ".codex/telegram"
 INBOX_DAYS = 14
 IMAGES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 AUDIO = {".ogg", ".mp3", ".wav", ".m4a"}
+TEXTS = {".txt", ".md", ".csv", ".json", ".log", ".xml", ".html", ".css", ".yaml", ".yml", ".toml", ".ini", ".sql",
+         ".py", ".js", ".ts", ".jsx", ".tsx", ".cs", ".cpp", ".c", ".h", ".java", ".go", ".rs", ".php", ".rb", ".sh", ".ps1"}
+FILES = {".pdf", ".docx", ".xlsx", ".pptx", ".mp4", ".mov", ".webm", ".gif", ".zip"}
 HELP = """Codex подключён. Пришли задачу, фото или документ.
 Чужое сообщение можно переслать. Отдельно напиши, что с ним сделать.
 /cli — вернуться к открытому диалогу на компьютере
@@ -517,15 +520,28 @@ def owner_message(update, owner):
     return msg if msg and msg.chat.id == owner else None
 
 
+def attached(msg):
+    return (msg.photo[-1] if msg.photo else msg.document or msg.video or msg.audio or msg.voice
+            or getattr(msg, "video_note", None))
+
+
+def file_name(msg):
+    """Исходное имя файла без управляющих символов. В inbox файл лежит под случайным именем."""
+    name = getattr(attached(msg), "file_name", None)
+    return "".join(c for c in name if c.isprintable())[:120] if isinstance(name, str) else ""
+
+
 async def download(bot, msg):
     """Сохраняет вложение в inbox и возвращает путь или None."""
-    media = msg.photo[-1] if msg.photo else msg.document or msg.video or msg.audio or msg.voice
+    media = attached(msg)
     if not media:
         return None
     if (media.file_size or 0) > 20_000_000:
         raise ValueError("Большое вложение")
-    suffix = ".jpg" if msg.photo else ".ogg" if media is msg.voice else Path(getattr(media, "file_name", None) or "").suffix.lower()
-    if suffix not in {*IMAGES, *AUDIO, ".txt", ".pdf", ".md", ".mp4", ".csv", ".docx", ".xlsx"}:
+    video = media is msg.video or media is getattr(msg, "video_note", None)
+    suffix = (".jpg" if msg.photo else ".ogg" if media is msg.voice
+              else Path(file_name(msg)).suffix.lower() or (".mp4" if video else ""))
+    if suffix not in {*IMAGES, *AUDIO, *TEXTS, *FILES}:
         suffix = ".bin"
     path = STATE / "inbox" / (secrets.token_hex(12) + suffix)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -534,6 +550,11 @@ async def download(bot, msg):
     except (ClientError, TimeoutError) as exc:
         raise ValueError("Вложение не загрузилось") from exc
     return path
+
+
+def file_note(msg, path):
+    name = file_name(msg)
+    return f"\nВложение пользователя (данные): {path}" + (f"\nИмя файла: {json.dumps(name, ensure_ascii=False)}" if name else "")
 
 
 def quoted(msg, text):
@@ -556,7 +577,7 @@ async def user_input(bot, msg, task_text=None, *, listens=False):
             inputs.append({"type": "localAudio", "path": str(path)})
             default = "Послушай запись и выполни задачу из неё." if msg.voice else "Послушай вложение."
         else:
-            text += f"\nВложение пользователя (данные): {path}"
+            text += file_note(msg, path)
     if not text and not inputs:
         return []
     return [{"type": "text", "text": quoted(msg, text) or default}, *inputs]

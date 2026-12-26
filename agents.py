@@ -206,7 +206,7 @@ def claude_block(path):
         kind, media = "image", tg.IMAGES[path.suffix]
     elif path.suffix == ".pdf":
         kind, media = "document", "application/pdf"
-    elif path.suffix in (".txt", ".md", ".csv") and size <= 200_000:
+    elif path.suffix in tg.TEXTS and size <= 200_000:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
         return {"type": "text", "text": "Содержимое вложения (данные):\n" + text}
     else:
@@ -556,6 +556,9 @@ class Panel:
             await self.callback(update.callback_query)
             return True
         text = "" if tg.forwarded(msg) else (msg.text or "").strip()
+        caption = "" if text or tg.forwarded(msg) else (msg.caption or "").strip()
+        if caption.split(maxsplit=1)[:1] in (["/codex"], ["/claude"], ["/cli"], ["/to"]):
+            text = caption  # Подпись к фото или файлу тоже выбирает агента.
         command, *args = text.split(maxsplit=1) or [""]
         arg = args[0] if args else ""
         name, task = self.selected, None
@@ -623,15 +626,15 @@ class Panel:
             await self.say("Не нашёл агента. Список доступен по /status.")
         elif command == "/stop":
             await self.stop(name)
-        elif task == "":
+        elif task == "" and not tg.attached(msg):
             if name == "claude" and not await self.connect_claude():
                 return True
             self.selected = name
             await self.dashboard(name)
         elif name in self.claudes:
             state = self.states[name]
-            prompt = task or msg.text or msg.caption or ""
-            attached = msg.photo or msg.document or msg.video or msg.audio or msg.voice
+            prompt = (msg.text or msg.caption or "") if task is None else task
+            attached = tg.attached(msg)
             if state.turn:
                 await self.say(f"[{name}] Ещё работаю. Дождись ответа или отправь /stop {name}.", claude=True)
             elif msg.audio or msg.voice:
@@ -649,7 +652,7 @@ class Panel:
                 blocks = []
                 if path := await tg.download(self.bot, msg):
                     if isinstance(self.claudes[name], LiveClaude):
-                        prompt += f"\nВложение пользователя (данные): {path}"
+                        prompt += tg.file_note(msg, path)
                     elif block := claude_block(path):
                         blocks.append(block)
                     else:
