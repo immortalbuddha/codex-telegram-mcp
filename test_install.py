@@ -1,4 +1,5 @@
 import tempfile
+import sys
 import secrets
 import tomllib
 import unittest
@@ -12,6 +13,21 @@ from test_bridge import msg
 
 
 class FirstInstallTests(unittest.TestCase):
+    def test_bundled_setup_reuses_pairing_and_skips_pip(self):
+        home = Path(tempfile.mkdtemp())
+        root = home / ".codex/telegram"
+        root.mkdir(parents=True)
+        (root / "bot.dat").write_bytes(b"already paired")
+        with patch.object(install.subprocess, "run") as calls:
+            for _ in range(2):
+                install.install(home, bundled=True)
+        self.assertEqual(calls.call_count, 2)
+        self.assertTrue(all("--help" in c.args[0] for c in calls.call_args_list))
+        config = tomllib.loads((root.parent / "config.toml").read_text("utf8"))
+        self.assertEqual(config["mcp_servers"]["telegram"]["command"], sys.executable)
+        self.assertEqual((root / "bot.dat").read_bytes(), b"already paired")
+        self.assertTrue((root / "agent_icons.py").exists())
+
     def test_create_and_update(self):
         root = Path("C:/Users/Test User/.codex/telegram")
         for src in (b"", b"model = 'keep'\n", b"[features]\nother = true\n",

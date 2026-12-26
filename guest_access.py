@@ -83,7 +83,7 @@ class Guests:
 
     async def say(self, uid, text):
         try:
-            await tg.deliver(self.bot, uid, text)
+            await tg.deliver(self.bot, uid, text, claude=False)
         except (TelegramAPIError, TimeoutError):
             # Блокировка бота гостем не должна оборвать работу владельца.
             pass

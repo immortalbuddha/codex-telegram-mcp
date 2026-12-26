@@ -12,6 +12,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 import telegram_bridge as tg
+import agent_icons
 from guest_access import Guests
 from claude_live import LiveClaude, windows
 
@@ -78,6 +79,22 @@ def action(item):
     return {"webSearch": "Ищет в интернете", "imageView": "Смотрит изображение",
             "collabAgentToolCall": "Работает с подагентами", "contextCompaction": "Сжимает контекст",
             "agentMessage": "Пишет ответ", "reasoning": "Анализирует задачу"}.get(kind, "")
+
+
+def step_icon(step):
+    for words, icon in (
+        (("Читает", "Смотрит список", "Работает на ПК · Read"), "read"),
+        (("Ищет в интернете", "Работает на ПК · Web"), "web"),
+        (("Ищет", "Работает на ПК · Grep", "Работает на ПК · Glob"), "look"),
+        (("Выполняет", "Работает на ПК · Bash"), "run"),
+        (("Правит", "Записывает", "Работает на ПК · Edit", "Работает на ПК · Write"), "write"),
+        (("Работает с подагентами",), "agents"), (("Смотрит изображение",), "see"),
+        (("Пишет",), "reply"), (("Анализирует", "Сжимает"), "think"),
+        (("Начинает", "Claude принял"), "start"), (("Жду",), "wait"),
+    ):
+        if step.startswith(words):
+            return icon
+    return "tool"
 
 
 class Progress:
@@ -155,6 +172,24 @@ class Progress:
         else:
             lines.append("Токены · пока нет данных")
         return "\n".join(lines)
+
+    def decorated(self, now, waiting, compact, claude):
+        lines = tg.clean(self.describe(now, waiting, compact)).split("\n")
+        status = "ask" if waiting else {"Готово": "done", "Ошибка": "failed", "Остановлен": "stop",
+                                        "Работает": "run", "Занят на ПК": "run"}.get(self.status, "idle")
+        parts = [("logo", claude, lines[0] + "\n"), (status, claude, lines[1])]
+        for line in lines[2:]:
+            if not line:
+                continue
+            icon = "reply"
+            if line == self.step:
+                icon = step_icon(line)
+            elif line.startswith(("Всего в диалоге", "Токены ·")):
+                icon = "tokens"
+            elif line.startswith("Задача ·") or line == self.plan:
+                icon = "plan"
+            parts.extend([(None, claude, "\n"), (icon, claude, line)])
+        return parts
 
 
 def claude_tokens(usage):
@@ -258,7 +293,7 @@ HELP = """Выбери агента кнопкой и напиши задачу.
 /status покажет всех агентов, время и токены.
 /status имя покажет одного агента.
 /model покажет модель для нового окна Claude.
-/effort xhigh задаст усилие для нового окна или следующей задачи отдельного агента Claude.
+/effort покажет уровни выбранного агента. Например, /effort codex high или /effort claude xhigh.
 /agent имя codex папка или /agent имя claude папка создаст агента в проекте на рабочем столе. Например, /agent test claude Demo.
 /access покажет гостей. Для доверенного друга используй /grant ID, для отзыва доступа /revoke ID. Свой номер друг узнает через /id.
 /to имя текст отправит задачу по имени.
@@ -315,8 +350,8 @@ class Panel:
         state = self.states[name] = Progress(name, "Claude Code", cwd)
         self.claudes[name] = Claude(state, self.main.codex.events)
 
-    async def say(self, text):
-        await tg.deliver(self.bot, self.owner, text)
+    async def say(self, text, *, claude=False):
+        await tg.deliver(self.bot, self.owner, text, claude=claude)
 
     async def connect_claude(self, sid="", *, sending=False):
         agent = self.claudes["claude"]
@@ -326,31 +361,31 @@ class Panel:
         if sid:
             choices = [w for w in choices if w.sid == sid]
             if not choices:
-                await self.say("Этот диалог Claude уже закрыт. Нажми «claude», чтобы подключиться заново.")
+                await self.say("Этот диалог Claude уже закрыт. Нажми «claude», чтобы подключиться заново.", claude=True)
                 return False
         elif not choices:
             try:
                 window = await agent.launch(self.states["codex"].cwd)
             except OSError:
-                await self.say("Не удалось открыть Claude Code. Проверь установку и папку проекта на ПК.")
+                await self.say("Не удалось открыть Claude Code. Проверь установку и папку проекта на ПК.", claude=True)
                 return False
             if not window:
-                await self.say("Окно запускается. Проверь его на ПК и нажми «claude» ещё раз.")
+                await self.say("Окно запускается. Проверь его на ПК и нажми «claude» ещё раз.", claude=True)
                 return False
             choices = [window]
         if len(choices) > 1:
             rows = [[InlineKeyboardButton(text=f"{brief(w.cwd.name, 32)} · {w.sid[:8]}",
                                           callback_data="window:" + w.sid)] for w in choices[:20]]
-            await self.bot.send_message(self.owner, "Выбери окно Claude Code и отправь задачу.",
-                                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            await agent_icons.send(self.bot, self.owner, [("logo", True, "Выбери окно Claude Code и отправь задачу.")],
+                                   InlineKeyboardMarkup(inline_keyboard=rows))
             return False
         window = choices[0]
         if not window.pipe:
-            await self.say("В этом окне Claude недоступен приём сообщений. Проверь /status в Claude Code.")
+            await self.say("В этом окне Claude недоступен приём сообщений. Проверь /status в Claude Code.", claude=True)
             return False
         agent.bind(window)
         if sending and window.status != "idle":
-            await self.say("Claude занят на ПК. Дождись завершения задачи и отправь сообщение снова.")
+            await self.say("Claude занят на ПК. Дождись завершения задачи и отправь сообщение снова.", claude=True)
             return False
         return True
 
@@ -399,53 +434,55 @@ class Panel:
     async def dashboard(self, name="", edit=None, help_text=False, automatic=False):
         now = time.time()
         names = [name] if name else list(self.states)
-        lines = [f"Codex CLI открыт {elapsed(now - self.launched)}\nВыбран {self.selected}"]
+        parts = [("logo", False, f"Codex CLI открыт {elapsed(now - self.launched)}\nВыбран {self.selected}")]
         if help_text:
-            lines.append(HELP)
+            parts.append((None, False, "\n\n" + HELP))
         choices, stops = [], []
         for key in names:
             s = self.states[key]
             chat = self.chats.get(key)
             waiting = chat and (chat.question or chat.buttons)
-            lines.append(s.describe(now, waiting, compact=len(names) > 5))
+            parts.append((None, False, "\n\n"))
+            parts.extend(s.decorated(now, waiting, len(names) > 5, key in self.claudes))
             if s.turn:
                 label = "Не ждать ответ · claude" if key == "claude" else f"Стоп · {key}"
-                stops.append(InlineKeyboardButton(text=label, callback_data=f"stop:{key}:{s.nonce}"))
+                stops.append(InlineKeyboardButton(text=label, callback_data=f"stop:{key}:{s.nonce}",
+                             icon_custom_emoji_id=agent_icons.icon_id("stop", key in self.claudes)))
         for key in self.states:
             label = ("✓ " if key == self.selected else "") + key
-            choices.append(InlineKeyboardButton(text=label, callback_data="use:" + key))
+            choices.append(InlineKeyboardButton(text=label, callback_data="use:" + key,
+                           icon_custom_emoji_id=agent_icons.icon_id("logo", key in self.claudes)))
         rows = [items[i:i + 2] for items in (choices, stops) for i in range(0, len(items), 2)]
         if self.watch is not None and self.watch == edit:
             rows.append([InlineKeyboardButton(text="Пауза", callback_data="pause")])
         elif any(s.turn for s in self.states.values()):
             rows.append([InlineKeyboardButton(text="Следить", callback_data="watch")])
-        rows.append([InlineKeyboardButton(text="Обновить", callback_data="refresh"),
-                     InlineKeyboardButton(text="Помощь", callback_data="help")])
+        rows.append([InlineKeyboardButton(text="Обновить", callback_data="refresh",
+                                         icon_custom_emoji_id=agent_icons.icon_id("retry", self.selected in self.claudes)),
+                     InlineKeyboardButton(text="Помощь", callback_data="help",
+                                         icon_custom_emoji_id=agent_icons.icon_id("ask", self.selected in self.claudes))])
         markup = InlineKeyboardMarkup(inline_keyboard=rows)
-        text = tg.clean("\n\n".join(lines))
-        if edit is None:
-            await self.bot.send_message(self.owner, text, reply_markup=markup, disable_web_page_preview=True)
-        else:
-            try:
-                await self.bot.edit_message_text(text, chat_id=self.owner, message_id=edit, reply_markup=markup,
-                                                 disable_web_page_preview=True)
-            except TelegramBadRequest as exc:
-                if "message is not modified" not in str(exc):
-                    if self.watch == edit:
-                        self.watch = None
-                    if not automatic:
-                        await self.bot.send_message(self.owner, text, reply_markup=markup, disable_web_page_preview=True)
+        try:
+            await agent_icons.send(self.bot, self.owner, parts, markup, edit)
+        except TelegramBadRequest as exc:
+            if edit is None:
+                raise
+            if "message is not modified" not in str(exc):
+                if self.watch == edit:
+                    self.watch = None
+                if not automatic:
+                    await agent_icons.send(self.bot, self.owner, parts, markup)
 
     async def stop(self, name):
         s = self.states[name]
         if not s.turn:
-            return await self.say(f"[{name}] Сейчас нет активной задачи.")
+            return await self.say(f"[{name}] Сейчас нет активной задачи.", claude=name in self.claudes)
         if name in self.claudes:
             await self.claudes[name].stop()
             if name == "claude":
-                await self.say("Больше не жду ответ. Чтобы прервать задачу Claude, нажми Esc в окне на ПК.")
+                await self.say("Больше не жду ответ. Чтобы прервать задачу Claude, нажми Esc в окне на ПК.", claude=True)
             else:
-                await self.say(f"[{name}] Остановлен за {elapsed(s.ended - s.started)}.")
+                await self.say(f"[{name}] Остановлен за {elapsed(s.ended - s.started)}.", claude=True)
         else:
             c = self.chats[name].codex
             await c.call("turn/interrupt", {"threadId": c.thread, "turnId": s.turn})
@@ -514,13 +551,18 @@ class Panel:
                 live.model = models[arg.lower()]
             await self.say(f"Для нового окна Claude · {live.model}\n"
                            "/model opus · /model sonnet · /model haiku\n"
-                           "В открытом окне смени модель командой /model на ПК.")
+                           "В открытом окне смени модель командой /model на ПК.", claude=True)
             return True
         if command == "/effort":
-            target = self.selected if self.selected in self.claudes else "claude"
+            target, value = self.selected, arg.lower()
+            parts = value.split(maxsplit=1)
+            if parts and parts[0] in self.states and (len(parts) == 2 or parts[0] in ("codex", "claude")):
+                target, value = (parts + [""])[:2]
+            if target in self.chats:
+                await self.chats[target].effort(value)
+                return True
             agent = self.claudes[target]
             levels = ("low", "medium", "high", "xhigh", "max", "default")
-            value = arg.lower()
             if value in levels:
                 agent.effort = None if value == "default" else value
             scope = "Новое окно Claude" if target == "claude" else f"[{target}] Следующая задача"
@@ -531,7 +573,7 @@ class Panel:
                 info += "\n/effort " + " | ".join(levels)
             if target == "claude":
                 info += "\nЧтобы изменить усилие в уже открытом окне, введи /effort в нём на ПК."
-            await self.say(info)
+            await self.say(info, claude=True)
             return True
         if command in ("/agent", "/new"):
             if command == "/new":
@@ -562,16 +604,16 @@ class Panel:
             state = self.states[name]
             prompt = task or msg.text
             if state.turn:
-                await self.say(f"[{name}] Ещё работаю. Дождись ответа или отправь /stop {name}.")
+                await self.say(f"[{name}] Ещё работаю. Дождись ответа или отправь /stop {name}.", claude=True)
             elif not prompt:
-                await self.say("Для Claude пришли текст. Вложения принимает Codex.")
+                await self.say("Для Claude пришли текст. Вложения принимает Codex.", claude=True)
             else:
                 if name == "claude":
                     bound = self.claudes[name].window
                     if not await self.connect_claude(bound.sid if bound else "", sending=True):
                         return True
                 if not tg.desktop_folder(state.cwd) or not state.cwd.is_dir():
-                    await self.say("Папка агента недоступна. Проверь проект на рабочем столе.")
+                    await self.say("Папка агента недоступна. Проверь проект на рабочем столе.", claude=True)
                     return True
                 if tg.forwarded(msg):
                     prompt = (await tg.user_input(self.bot, msg))[0]["text"]
@@ -579,14 +621,14 @@ class Panel:
                     await self.claudes[name].start(prompt)
                 except (OSError, ValueError, KeyError):
                     if name == "claude":
-                        await self.say("Не удалось передать задачу в окно Claude. Проверь окно и нажми «claude» ещё раз.")
+                        await self.say("Не удалось передать задачу в окно Claude. Проверь окно и нажми «claude» ещё раз.", claude=True)
                         return True
-                    await self.say(f"[{name}] Не удалось запустить Claude Code. Проверь установку на компьютере.")
+                    await self.say(f"[{name}] Не удалось запустить Claude Code. Проверь установку на компьютере.", claude=True)
                 else:
                     if name == "claude":
-                        await self.say(f"[claude] Передал задачу в окно на ПК · {state.cwd.name}.")
+                        await self.say(f"Передал задачу в окно на ПК · {state.cwd.name}.", claude=True)
                     else:
-                        await self.say(f"[{name}] Начал задачу в {state.cwd.name}.")
+                        await self.say(f"[{name}] Начал задачу в {state.cwd.name}.", claude=True)
         else:
             chat, state = self.chats[name], self.states[name]
             before = chat.turn
@@ -607,7 +649,8 @@ class Panel:
             state.finish("completed" if data["ok"] else "failed", time.time())
             answer = data.get("answer") or ("Готово." if data["ok"] else
                      "Claude Code не завершил задачу. Проверь вход в аккаунт и доступ к модели.")
-            await self.say(f"[{state.name}] {answer}\n\n{state.summary(time.time())}")
+            label = "" if state.name == "claude" else f"[{state.name}] "
+            await self.say(f"{label}{answer}\n\n{state.summary(time.time())}", claude=True)
             return
         params = data.get("params") or {}
         if await self.guests.event(data):

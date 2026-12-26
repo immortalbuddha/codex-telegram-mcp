@@ -29,12 +29,12 @@ async def pair(bot):
                     return msg.chat.id
 
 
-async def setup_bot():
+async def setup_bot(*, window=False):
     import win32crypt
     import telegram_bridge as tg
     from aiogram.exceptions import TelegramConflictError
 
-    token = getpass.getpass("Вставь токен нового бота от @BotFather и нажми Enter. Ввод скрыт. ").strip()
+    token = (input() if window else getpass.getpass("Вставь токен нового бота от @BotFather и нажми Enter. Ввод скрыт. ")).strip()
     try:
         async with tg.telegram(token).context() as bot:
             owner = await pair(bot)
@@ -72,7 +72,7 @@ def startup_config(data, bridge):
     return text.encode("utf-8")
 
 
-def server_config(data: bytes, root: Path) -> bytes:
+def server_config(data: bytes, root: Path, python=None) -> bytes:
     text = data.decode("utf-8-sig")
     config = tomllib.loads(text)
     newline = "\r\n" if "\r\n" in text else "\n"
@@ -90,7 +90,7 @@ def server_config(data: bytes, root: Path) -> bytes:
     text = startup_config(text.encode("utf-8"), old).decode("utf-8")
     config = tomllib.loads(text)
     server = config["mcp_servers"]["telegram"]
-    server["command"] = str(root / "venv-mcp/Scripts/python.exe")
+    server["command"] = str(python or root / "venv-mcp/Scripts/python.exe")
     server["args"] = ["-I", "-B", "-u", "-X", "utf8", str(target), "--mcp"]
     server["startup_timeout_sec"] = 30
     prefix, section = text.split("[mcp_servers.telegram]", 1)
@@ -107,30 +107,34 @@ def server_config(data: bytes, root: Path) -> bytes:
     return updated.encode("utf-8")
 
 
-def install(home: Path) -> None:
+def install(home: Path, *, bundled=False) -> None:
     root = home / ".codex/telegram"
     config = root.parent / "config.toml"
     source = Path(__file__).resolve().parent
     previous = config.read_bytes() if config.exists() else None
-    updated = server_config(previous or b"", root)
+    updated = server_config(previous or b"", root, sys.executable if bundled else None)
     root.mkdir(parents=True, exist_ok=True)
     legacy = home / ".claude/channels/telegram"
     existing = (any((root / name).is_file() for name in ("telegram_mcp.py", "telegram_bridge.py"))
                 and (legacy / "access.json").is_file() and (legacy / ".env").is_file())
     modules = []
-    for name in ("telegram_bridge.py", "claude_live.py", "guest_access.py", "agents.py", "telegram_mcp.py"):
+    for name in ("agent_icons.py", "telegram_bridge.py", "claude_live.py", "guest_access.py", "agents.py", "telegram_mcp.py"):
         path = root / name
         modules.append((path, path.read_bytes() if path.exists() else None, (source / name).read_bytes()))
-    python = root / "venv-mcp/Scripts/python.exe"
-    if not python.exists():
-        subprocess.run([sys.executable, "-I", "-m", "venv", root / "venv-mcp"], check=True)
-    print("Проверяю зависимости Python. Для первой установки нужен интернет.", flush=True)
-    subprocess.run([python, "-I", "-m", "pip", "--disable-pip-version-check", "install", "-q",
-                    "--only-binary=:all:", "-r", source / "requirements.txt"], check=True)
+    python = Path(sys.executable) if bundled else root / "venv-mcp/Scripts/python.exe"
+    if not bundled:
+        if not python.exists():
+            subprocess.run([sys.executable, "-I", "-m", "venv", root / "venv-mcp"], check=True)
+        print("Проверяю зависимости Python. Для первой установки нужен интернет.", flush=True)
+        subprocess.run([python, "-I", "-m", "pip", "--disable-pip-version-check", "install", "-q",
+                        "--only-binary=:all:", "-r", source / "requirements.txt"], check=True)
     subprocess.run([python, "-I", "-B", "-X", "utf8", source / "telegram_mcp.py", "--help"],
                    stdout=subprocess.DEVNULL, check=True, timeout=30)
     if not existing and not (root / "bot.dat").exists():
-        subprocess.run([python, "-I", "-B", "-X", "utf8", source / "install.py", "--pair"], check=True)
+        if bundled:
+            asyncio.run(setup_bot(window=True))
+        else:
+            subprocess.run([python, "-I", "-B", "-X", "utf8", source / "install.py", "--pair"], check=True)
         if not (root / "bot.dat").exists():
             raise RuntimeError("Не удалось привязать бота.")
     for path, old, new in [*modules, (config, previous, updated)]:
@@ -155,12 +159,13 @@ def install(home: Path) -> None:
 
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
+    if "--pair" in sys.argv or "--bundled" in sys.argv:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         if "--pair" in sys.argv:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
             asyncio.run(setup_bot())
         else:
-            install(Path.home())
+            install(Path.home(), bundled="--bundled" in sys.argv)
     except subprocess.CalledProcessError:
         raise SystemExit("Установка прервалась. Проверь сообщение выше и снова запусти install.cmd.")
     except Exception as exc:

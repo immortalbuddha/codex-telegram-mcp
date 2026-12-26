@@ -21,6 +21,10 @@ from aiohttp import ClientSession, ClientTimeout
 from aiohttp.resolver import ThreadedResolver
 from dotenv import dotenv_values
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_icons
+
 DESKTOP = Path.home() / "Desktop"
 CLAUDE = Path.home() / ".claude/channels/telegram"
 STATE = Path.home() / ".codex/telegram"
@@ -145,11 +149,14 @@ def attachment(path):
     return p
 
 
-async def deliver(bot, owner, text="", files=()):
+async def deliver(bot, owner, text="", files=(), *, claude=None):
     paths = [attachment(f) for f in files]
     ids = []
     for part in chunks(text):
-        msg = await bot.send_message(owner, part, disable_web_page_preview=True)
+        if claude is None:
+            msg = await bot.send_message(owner, part, disable_web_page_preview=True)
+        else:
+            msg = await agent_icons.send(bot, owner, [("logo", claude, part)])
         ids.append(msg.message_id)
     for path in paths:
         ext = path.suffix.lower()
@@ -493,10 +500,35 @@ class Chat:
         self.changes = {}
         self.answered = False
         self.agent = ""
+        self.next_effort = None
+
+    async def effort(self, value):
+        thread = (await self.codex.call("thread/read", {"threadId": self.codex.thread}))["thread"]
+        model = thread.get("model")
+        query = {"includeHidden": True, "limit": 100}
+        while True:
+            page = await self.codex.call("model/list", query)
+            entry = next((m for m in page["data"] if model and model in (m.get("id"), m.get("model"))), None)
+            if entry or not page.get("nextCursor"):
+                break
+            query["cursor"] = page["nextCursor"]
+        if not entry or not entry.get("supportedReasoningEfforts"):
+            return await self.say("Codex не сообщил доступные уровни для этой модели. Проверь /model на ПК.")
+        levels = [v["reasoningEffort"] for v in entry["supportedReasoningEfforts"]]
+        selected = entry.get("defaultReasoningEffort") if value == "default" else value
+        info = [f"{model} · сейчас {thread.get('reasoningEffort') or 'по умолчанию'}"]
+        if value and selected in levels:
+            self.next_effort = (model, selected)
+        elif value:
+            info.append("Уровень недоступен. Настройка осталась прежней.")
+        if self.next_effort and self.next_effort[0] == model:
+            info.append(f"Со следующей задачи в Telegram · {self.next_effort[1]}")
+        info.append("/effort " + " | ".join([*levels, "default"]))
+        await self.say("\n".join(info))
 
     @property
     def label(self):
-        return f"[{self.agent}] " if self.agent else ""
+        return f"[{self.agent}] " if self.agent and self.agent != "codex" else ""
 
     async def attach(self, new=False):
         self.turn = await self.codex.connect(new=new)
@@ -508,7 +540,7 @@ class Chat:
         print("Подключён отдельный диалог." if new else "Подключён диалог CLI.", file=sys.stderr, flush=True)
 
     async def say(self, text):
-        await deliver(self.bot, self.owner, self.label + text)
+        await deliver(self.bot, self.owner, self.label + text, claude=False if self.agent else None)
 
     async def subscribe_first(self):
         if self.codex.first_pending:
@@ -540,7 +572,7 @@ class Chat:
         markup = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Разрешить", callback_data="yes:" + key),
             InlineKeyboardButton(text="Отказать", callback_data="no:" + key)]])
-        msg = await self.bot.send_message(self.owner, prompt, reply_markup=markup, disable_web_page_preview=True)
+        msg = await agent_icons.send(self.bot, self.owner, [("logo", False, ""), ("approve", False, prompt)], markup)
         self.buttons[key] = (num, msg.message_id, time.monotonic() + 300)
 
     async def callback(self, query):
@@ -667,7 +699,16 @@ class Chat:
             if self.turn:
                 await self.codex.call("turn/steer", {"threadId": self.codex.thread, "expectedTurnId": self.turn, "input": inputs})
                 return True
-            result = await self.codex.call("turn/start", {"threadId": self.codex.thread, "input": inputs})
+            params = {"threadId": self.codex.thread, "input": inputs}
+            if self.next_effort:
+                model, effort = self.next_effort
+                current = await self.codex.call("thread/read", {"threadId": self.codex.thread})
+                if current["thread"].get("model") == model:
+                    params["effort"] = effort
+                else:
+                    await self.say("Модель сменилась. Использую её текущий уровень. Проверить можно через /effort.")
+            result = await self.codex.call("turn/start", params)
+            self.next_effort = None
             self.turn = result["turn"]["id"]
             self.answered = False
             await self.subscribe_first()

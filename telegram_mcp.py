@@ -281,7 +281,7 @@ async def lifespan(_: Server) -> AsyncIterator[None]:
                 await asyncio.gather(task, return_exceptions=True)
 
 
-app = Server("telegram_mcp", version="2.2.0", lifespan=lifespan)
+app = Server("telegram_mcp", version="2.3.0", lifespan=lifespan)
 
 
 @app.list_tools()

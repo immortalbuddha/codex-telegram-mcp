@@ -7,6 +7,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock, patch
 
 import agents
+import agent_icons
 import claude_live
 import telegram_bridge as tg
 from test_bridge import click, msg
@@ -86,6 +87,46 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rpc.call.await_count, 2)
         await self.panel.update(msg("/stop codex"))
         self.rpc.call.assert_awaited_with("turn/interrupt", {"threadId": "main", "turnId": "next"})
+
+    async def test_agent_icons_and_offsets(self):
+        for key in ("codex", "claude"):
+            state = self.panel.states[key]
+            state.start(key, 101, "Проверка 🪙")
+            state.step = "Читает example.py" if key == "codex" else "Правит example.py"
+        await self.panel.dashboard()
+        call = self.bot.send_message.await_args
+        text = call.args[1].encode("utf-16-le")
+        icons = {}
+        for entity in call.kwargs["entities"]:
+            raw = text[2*entity.offset:2*(entity.offset+entity.length)]
+            icons[entity.custom_emoji_id] = raw.decode("utf-16-le")
+        self.assertEqual(icons[agent_icons.icon_id("read")], "📄")
+        self.assertEqual(icons[agent_icons.icon_id("write", True)], "🛠️")
+        self.assertEqual(icons["5294009790362594584"], "✨")
+        self.assertEqual(icons["5294034486424547063"], "✨")
+        buttons = {b.callback_data: b for row in call.kwargs["reply_markup"].inline_keyboard for b in row}
+        self.assertEqual(buttons["use:claude"].icon_custom_emoji_id, agent_icons.icon_id("logo", True))
+        self.panel.selected = "codex"
+        await self.panel.event({"claude": "claude", "turn": "claude", "ok": True, "answer": "Сделано"})
+        reply = self.bot.send_message.await_args
+        self.assertTrue(reply.args[1].startswith("✨ Сделано"))
+        self.assertEqual(reply.kwargs["entities"][0].custom_emoji_id, agent_icons.icon_id("logo", True))
+
+    async def test_emoji_denied_falls_back_to_plain_buttons(self):
+        self.bot.send_message.side_effect = [
+            agents.TelegramBadRequest(method=None, message="CUSTOM_EMOJI_INVALID"), Obj(message_id=7)]
+        await self.panel.dashboard()
+        sent = self.bot.send_message.await_args
+        self.assertIsNone(sent.kwargs["entities"])
+        self.assertTrue(all(b.icon_custom_emoji_id is None for row in sent.kwargs["reply_markup"].inline_keyboard
+                            for b in row))
+
+    async def test_long_codex_reply_keeps_each_logo(self):
+        await self.chat.say("Д" * 5000)
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        for call in self.bot.send_message.await_args_list:
+            self.assertTrue(call.args[1].startswith("✨ Д"))
+            self.assertEqual(call.kwargs["entities"][0].custom_emoji_id, agent_icons.icon_id("logo"))
 
     async def test_separate_codex_agent_receives_only_its_events(self):
         self.rpc.call.side_effect = [
@@ -201,11 +242,11 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_effort_before_launch_and_untrusted_inputs(self):
         self.windows.return_value = []
         for value in ("low", "medium", "high", "max", "xhigh"):
-            await self.panel.update(msg("/effort " + value))
+            await self.panel.update(msg("/effort claude " + value))
             self.assertEqual(self.panel.claudes["claude"].effort, value)
-        await self.panel.update(msg("/effort high --tools all"))
-        await self.panel.update(msg("/effort low", user=8))
-        await self.panel.update(msg("/effort"))
+        await self.panel.update(msg("/effort claude high --tools all"))
+        await self.panel.update(msg("/effort claude low", user=8))
+        await self.panel.update(msg("/effort claude"))
         self.assertIn("xhigh", self.bot.send_message.await_args.args[1])
         with patch.object(claude_live.subprocess, "Popen") as launch, \
                 patch.object(claude_live, "current", return_value=self.window):
@@ -215,6 +256,59 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
             await self.panel.update(msg("/effort default"))
             self.assertIsNone(self.panel.claudes["claude"].effort)
             launch.assert_called_once()
+
+    async def test_codex_effort_uses_active_model_and_preserves_steer(self):
+        thread = {"model": "demo", "reasoningEffort": "high"}
+        def rpc(method, params):
+            if method == "thread/read":
+                return {"thread": thread}
+            if method == "model/list":
+                if "cursor" not in params:
+                    return {"data": [], "nextCursor": "more"}
+                return {"data": [{"model": "demo", "defaultReasoningEffort": "medium",
+                                 "supportedReasoningEfforts": [{"reasoningEffort": e} for e in
+                                                               ("medium", "high", "ultra")]}]}
+            return {"turn": {"id": "test"}}
+        self.rpc.call.side_effect = rpc
+        await self.panel.update(msg("/effort"))
+        info = self.bot.send_message.await_args.args[1]
+        self.assertIn("high", info)
+        self.assertIn("ultra", info)
+        self.assertNotIn("max", info)
+        await self.panel.update(msg("/effort ultra"))
+        await self.panel.update(msg("/effort max"))
+        self.assertIn("недоступен", self.bot.send_message.await_args.args[1])
+        self.chat.turn = "ongoing"
+        await self.panel.update(msg("Уточнение"))
+        self.assertEqual(self.rpc.call.await_args.args[0], "turn/steer")
+        self.assertNotIn("effort", self.rpc.call.await_args.args[1])
+        self.chat.turn = None
+        await self.panel.update(msg("Новая задача"))
+        self.assertEqual(self.rpc.call.await_args.args[1]["effort"], "ultra")
+        self.assertIsNone(self.panel.claudes["claude"].effort)
+        self.chat.turn = None
+        await self.panel.update(msg("/effort codex default"))
+        await self.panel.update(msg("/codex Следующая"))
+        self.assertEqual(self.rpc.call.await_args.args[1]["effort"], "medium")
+        self.chat.turn = None
+        await self.panel.update(msg("/effort high"))
+        thread["model"] = "changed"
+        await self.panel.update(msg("Тест"))
+        self.assertNotIn("effort", self.rpc.call.await_args.args[1])
+
+    async def test_effort_only_affects_named_codex(self):
+        self.rpc.call.side_effect = [
+            {"thread": {"id": "another"}, "sandbox": {"type": "workspaceWrite"}, "cwd": str(tg.DESKTOP)},
+            {"thread": {"model": "demo"}},
+            {"data": [{"id": "demo", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}]},
+            {"turn": {"id": "a"}}, {"thread": {"model": "demo"}}, {"turn": {"id": "b"}}]
+        await self.panel.update(msg("/agent extra codex"))
+        await self.panel.update(msg("/effort low"))
+        await self.panel.update(msg("/codex Первая"))
+        self.assertNotIn("effort", self.rpc.call.await_args.args[1])
+        await self.panel.update(msg("/to extra Вторая"))
+        self.assertEqual(self.rpc.call.await_args.args[1]["threadId"], "another")
+        self.assertEqual(self.rpc.call.await_args.args[1]["effort"], "low")
 
     async def test_effort_of_separate_agent_and_forwarded_command(self):
         await self.panel.update(msg("/agent second claude"))
@@ -275,7 +369,7 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
                 out.write(line("assistant", "finish"))
             await self.panel.event(await asyncio.wait_for(self.rpc.events.get(), 2))
             text = self.bot.send_message.await_args.args[1]
-            self.assertIn("[claude] finish", text)
+            self.assertTrue(text.startswith("✨ finish"))
             self.assertFalse(any(x in text for x in ("earlier", "local", "different", "child")))
 
     async def test_pc_input_cannot_leak_to_telegram(self):

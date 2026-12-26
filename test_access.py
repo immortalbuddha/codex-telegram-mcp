@@ -110,7 +110,7 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_not_called()
         await answer("g9", "tg9")
         self.bot.send_message.assert_awaited_once()
-        self.assertEqual(self.bot.send_message.await_args.args, (9, "answer"))
+        self.assertEqual(self.bot.send_message.await_args.args, (9, "✨ answer"))
         await self.panel.update(msg("/revoke 8"))
         self.assertIn(("turn/interrupt", {"threadId": "g8", "turnId": "tg8"}),
                       [c.args for c in self.rpc.call.await_args_list])
