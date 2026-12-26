@@ -163,7 +163,8 @@ def open_folder(cwd):
         return True
     file = STATE / "folders.txt"
     try:
-        if (not path.is_dir() or any(p.startswith(".") for p in path.parts)
+        # Корень диска открыл бы боту все проекты и файлы на нём.
+        if (not path.is_dir() or path == path.parent or any(p.startswith(".") for p in path.parts)
                 or any(p.samefile(path) for p in STATE.parents)):
             return False
         text = file.read_text(encoding="utf-8-sig") if file.exists() else ""

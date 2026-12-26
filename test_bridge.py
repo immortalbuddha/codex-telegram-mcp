@@ -338,6 +338,13 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             file.unlink()
             self.assertTrue(window(project))
 
+    async def test_whole_disk_is_not_remembered(self):
+        state = Path(tempfile.mkdtemp()).resolve()
+        # Диск без настроек бота внутри, например E:\\.
+        with patch.object(tg, "STATE", state), patch.object(Path, "samefile", return_value=False):
+            self.assertFalse(tg.open_folder(state.anchor))
+        self.assertFalse((state / "folders.txt").exists())
+
     async def test_folder_with_bot_settings_is_never_allowed(self):
         home = Path(tempfile.mkdtemp()).resolve()
         state = home / ".codex/telegram"

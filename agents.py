@@ -296,7 +296,7 @@ HELP = """Выбери агента кнопкой и напиши задачу.
 /model покажет модель для нового окна Claude.
 /effort покажет уровни выбранного агента. Например, /effort codex high или /effort claude xhigh.
 /agent имя codex папка или /agent имя claude папка создаст агента в папке на рабочем столе или там, где ты уже открывал Codex или Claude. Например, /agent test claude Demo.
-/access покажет гостей. Для доверенного друга используй /grant ID, для отзыва доступа /revoke ID. Свой номер друг узнает через /id.
+/access покажет гостей и их права: сеть, запись, папки и лимит задач. Для доверенного друга используй /grant ID, для отзыва доступа /revoke ID. Свой номер друг узнает через /id.
 /to имя текст отправит задачу по имени.
 /stop имя остановит задачу. Для окна Claude на ПК остановится только передача ответа. Саму задачу прерви клавишей Esc на ПК.
 /new откроет ещё один диалог Codex.
@@ -499,6 +499,15 @@ class Panel:
             for chat in self.chats.values():
                 if value in chat.buttons:
                     return await chat.callback(query)
+        elif action == "guest":
+            await self.bot.answer_callback_query(query.id)
+            text, markup = await self.guests.manage("/access", f"{name} {nonce.replace('-', ' ')}".removesuffix(" show"))
+            try:
+                await agent_icons.send(self.bot, self.owner, [("logo", False, text)], markup, query.message.message_id)
+            except TelegramBadRequest as exc:
+                if "message is not modified" not in str(exc):
+                    raise
+            return
         elif action == "window" or (action == "use" and name == "claude"):
             await self.bot.answer_callback_query(query.id)
             if await self.connect_claude(value if action == "window" else ""):
@@ -538,7 +547,8 @@ class Panel:
         arg = args[0] if args else ""
         name, task = self.selected, None
         if command in ("/id", "/grant", "/revoke", "/access"):
-            await self.say(await self.guests.manage(command, arg))
+            text, markup = await self.guests.manage(command, arg)
+            await agent_icons.send(self.bot, self.owner, [("logo", False, text)], markup)
             return True
         if command in ("/status", "/agents", "/start", "/help"):
             if arg and arg not in self.states:
