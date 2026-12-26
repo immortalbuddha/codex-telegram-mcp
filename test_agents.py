@@ -536,6 +536,113 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.chat.turn, "turn1")
             self.assertIsNone(self.panel.states["second"].turn)
 
+    def attached(self, kind, name=None, caption=None, data=b"data"):
+        update = msg(None)
+        media = Obj(file_size=len(data), file_name=name)
+        setattr(update.message, kind, [media] if kind == "photo" else media)
+        update.message.caption = caption
+        async def download(_, destination, **__):
+            destination.write_bytes(data)
+        self.bot.download.side_effect = download
+        return update
+
+    async def test_voice_goes_to_model_that_understands_audio(self):
+        models = [{"model": "deaf", "inputModalities": ["text"]}, {"model": "hears", "inputModalities": ["text", "audio"]}]
+        current = "hears"
+        def answer(method, params):
+            return {"thread/read": {"thread": {"model": current}}, "model/list": {"data": models},
+                    "turn/start": {"turn": {"id": "t"}}}[method]
+        self.rpc.call.side_effect = answer
+        with patch.object(tg, "STATE", Path(tempfile.mkdtemp())):
+            await self.panel.update(self.attached("voice"))
+            text, audio = self.rpc.call.await_args.args[1]["input"]
+            self.assertIn("Послушай запись", text["text"])
+            self.assertEqual((audio["type"], Path(audio["path"]).suffix), ("localAudio", ".ogg"))
+            self.chat.turn, current = None, "deaf"
+            self.rpc.call.reset_mock()
+            self.bot.download.reset_mock()
+            await self.panel.update(self.attached("voice"))
+            self.bot.download.assert_not_awaited()
+            self.assertNotIn("turn/start", [c.args[0] for c in self.rpc.call.await_args_list])
+            self.assertIn("hears", self.bot.send_message.await_args.args[1])
+            await self.panel.update(self.attached("audio", "song.mp3"))
+            inputs = self.rpc.call.await_args.args[1]["input"]
+            self.assertEqual([i["type"] for i in inputs], ["text"])
+            self.assertIn(".mp3", inputs[0]["text"])
+
+    async def test_codex_receives_photo_and_named_files(self):
+        def sent():
+            self.chat.turn = None
+            return self.rpc.call.await_args.args[1]["input"]
+        self.panel.selected = "claude"
+        with patch.object(tg, "STATE", Path(tempfile.mkdtemp())):
+            await self.panel.update(self.attached("photo", caption="/codex Что тут?"))
+            text, image = sent()
+            self.assertEqual((text["text"], image["type"]), ("Что тут?", "localImage"))
+            await self.panel.update(self.attached("photo", caption="/codex"))
+            self.assertEqual(sent()[0]["text"], "Посмотри вложение.")
+            self.assertEqual(self.panel.selected, "claude")
+            self.panel.selected = "codex"
+            for kind, name, suffix in (("document", "main.py", ".py"), ("document", "Отчёт 1.pptx", ".pptx"),
+                                       ("document", "setup.exe", ".bin"), ("video", None, ".mp4"), ("video_note", None, ".mp4")):
+                await self.panel.update(self.attached(kind, name))
+                (text,) = sent()
+                self.assertIn(suffix, text["text"])
+                self.assertIn(f'Имя файла: "{name}"' if name else "Вложение", text["text"])
+            await self.panel.update(self.attached("document", "a\n/off\u202e.txt"))
+            self.assertIn('Имя файла: "a/off.txt"', sent()[0]["text"])
+            for caption in ("/etc/hosts что это?", "/client не запускается"):
+                await self.panel.update(self.attached("photo", caption=caption))
+                self.assertEqual(sent()[0]["text"], caption)
+            quote = self.attached("photo", caption="/claude Привет")
+            quote.message.forward_origin = Obj()
+            await self.panel.update(quote)
+            self.assertIn("Пересланное", sent()[0]["text"])
+
+    async def test_attachments_for_claude_agent(self):
+        self.panel.add_claude("second", tg.DESKTOP)
+        self.panel.selected = "second"
+        start = self.panel.claudes["second"].start = AsyncMock()
+        with patch.object(tg, "STATE", Path(tempfile.mkdtemp())):
+            await self.panel.update(self.attached("photo", caption="Что тут?"))
+            text, (block,) = start.await_args.args
+            self.assertEqual(text, "Что тут?")
+            self.assertEqual(block, {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "ZGF0YQ=="}})
+            await self.panel.update(self.attached("document", "a.pdf"))
+            self.assertEqual(start.await_args.args[0], "Посмотри вложение.")
+            self.assertEqual(start.await_args.args[1][0]["type"], "document")
+            quote = self.attached("document", "notes.txt", "/stop", "привет".encode())
+            quote.message.forward_origin = Obj()
+            await self.panel.update(quote)
+            self.assertIn("Пересланное", start.await_args.args[0])
+            self.assertIn("привет", start.await_args.args[1][0]["text"])
+            self.assertEqual(start.await_count, 3)
+            for kind, name in (("document", "table.xlsx"), ("voice", None), ("audio", "a.mp3")):
+                await self.panel.update(self.attached(kind, name))
+            await self.panel.update(self.attached("photo", data=b"x" * 3_750_001))
+            self.assertEqual(start.await_count, 3)
+
+    async def test_claude_agent_reads_blocks_from_json_input(self):
+        agent = agents.Claude(agents.Progress("second", "Claude Code", tg.DESKTOP), asyncio.Queue())
+        proc = Obj(stdin=Mock(drain=AsyncMock()), stdout=Obj(readline=AsyncMock(return_value=b"")),
+                   returncode=0, wait=AsyncMock())
+        block = {"type": "text", "text": "вложение"}
+        with patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc)) as create:
+            await agent.start("Проверь", [block])
+            await agent.worker
+        args = create.await_args.args
+        self.assertEqual(args[args.index("--input-format") + 1], "stream-json")
+        sent = json.loads(proc.stdin.write.call_args.args[0])
+        self.assertEqual(sent["message"]["content"], [{"type": "text", "text": "Проверь"}, block])
+
+    async def test_open_claude_window_receives_attachment_path(self):
+        self.panel.selected = "claude"
+        start = self.panel.claudes["claude"].start = AsyncMock()
+        with patch.object(tg, "STATE", Path(tempfile.mkdtemp())):
+            await self.panel.update(self.attached("photo", caption="Что тут?"))
+        self.assertRegex(start.await_args.args[0], r"^Что тут\?\nВложение пользователя \(данные\): .*\.jpg$")
+        self.assertIn("подтверди на ПК", self.bot.send_message.await_args.args[1])
+
     async def test_claude_stop_ignores_late_completion_and_keeps_codex_running(self):
         await self.panel.update(msg("/codex Другая задача"))
         await self.panel.update(msg("/agent second claude"))

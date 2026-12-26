@@ -46,6 +46,8 @@ async def setup_bot(*, window=False):
             owner = await pair(bot)
     except TelegramConflictError:
         raise SystemExit("Этот бот уже подключён к другому приложению. Создай отдельного бота.")
+    except tg.ProxyError as exc:
+        raise SystemExit(str(exc))
     except TimeoutError:
         raise SystemExit("Время ожидания истекло. Запусти install.cmd ещё раз.")
     except Exception:

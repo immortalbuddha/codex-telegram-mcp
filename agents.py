@@ -1,5 +1,6 @@
 """Задачи и текущие показатели личного чата Telegram."""
 import asyncio
+import base64
 import json
 import os
 import re
@@ -198,6 +199,22 @@ def claude_tokens(usage):
                                                "cache_creation_input_tokens", "cache_read_input_tokens"))
 
 
+def claude_block(path):
+    """Вложение для отдельного агента Claude. Папку inbox ему читать нельзя, поэтому передаём содержимое."""
+    size = path.stat().st_size
+    if path.suffix in tg.IMAGES and size <= 3_750_000:
+        kind, media = "image", tg.IMAGES[path.suffix]
+    elif path.suffix == ".pdf":
+        kind, media = "document", "application/pdf"
+    elif path.suffix in tg.TEXTS and size <= 200_000:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        return {"type": "text", "text": "Содержимое вложения (данные):\n" + text}
+    else:
+        return None
+    data = base64.b64encode(path.read_bytes()).decode("ascii")
+    return {"type": kind, "source": {"type": "base64", "media_type": media, "data": data}}
+
+
 class Claude:
     def __init__(self, state, events):
         self.state, self.events = state, events
@@ -205,7 +222,7 @@ class Claude:
         self.effort = None
         self.counts = {}
 
-    def args(self):
+    def args(self, blocks=()):
         exe = Path(os.environ["APPDATA"]) / "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
         args = [str(exe), "-p", "--verbose", "--output-format", "stream-json",
                 "--safe-mode", "--restricted", "--strict-mcp-config",
@@ -217,14 +234,16 @@ class Claude:
                     f"{tool}({mask})" for tool in ("Read", "Edit", "Write")
                     for mask in ("**/.env*", "**/.git/**", "**/.claude/**", "**/.codex/**", "**/*.pem", "**/*.key")
                 ]}})]
+        if blocks:
+            args.extend(["--input-format", "stream-json"])
         if self.effort:
             args.extend(["--effort", self.effort])
         if self.session:
             args.extend(["--resume", self.session])
         return args
 
-    async def start(self, text):
-        self.proc = await asyncio.create_subprocess_exec(*self.args(), cwd=self.state.cwd,
+    async def start(self, text, blocks=()):
+        self.proc = await asyncio.create_subprocess_exec(*self.args(blocks), cwd=self.state.cwd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW, limit=8 * 1024**2)
         self.counts.clear()
@@ -232,6 +251,9 @@ class Claude:
         if self.state.total is None:
             self.state.total = 0
         self.state.start(secrets.token_hex(8), time.time(), text)
+        if blocks:
+            content = [{"type": "text", "text": text}, *blocks]
+            text = json.dumps({"type": "user", "message": {"role": "user", "content": content}}, ensure_ascii=False) + "\n"
         self.worker = asyncio.create_task(self.read(text))
 
     async def read(self, text):
@@ -303,7 +325,7 @@ HELP = """Выбери агента кнопкой и напиши задачу.
 /cli вернёт тебя в окно на компьютере.
 /off отключит бота и остановит запущенные им процессы Claude.
 
-Пересылки идут как цитаты. Вложения отправляй в Codex."""
+Пересылки идут как цитаты. Фото, PDF и текстовые файлы понимают оба агента, голосовые и остальные файлы отправляй в Codex."""
 
 
 class Panel:
@@ -543,6 +565,9 @@ class Panel:
             await self.callback(update.callback_query)
             return True
         text = "" if tg.forwarded(msg) else (msg.text or "").strip()
+        caption = "" if text or tg.forwarded(msg) else (msg.caption or "").strip()
+        if caption.split(maxsplit=1)[:1] in (["/codex"], ["/claude"], ["/cli"], ["/to"]):
+            text = caption  # Подпись к фото или файлу тоже выбирает агента.
         command, *args = text.split(maxsplit=1) or [""]
         arg = args[0] if args else ""
         name, task = self.selected, None
@@ -611,18 +636,21 @@ class Panel:
             await self.say("Не нашёл агента. Список доступен по /status.")
         elif command == "/stop":
             await self.stop(name)
-        elif task == "":
+        elif task == "" and not tg.attached(msg):
             if name == "claude" and not await self.connect_claude():
                 return True
             self.selected = name
             await self.dashboard(name)
         elif name in self.claudes:
             state = self.states[name]
-            prompt = task or msg.text
+            prompt = (msg.text or msg.caption or "") if task is None else task
+            attached = tg.attached(msg)
             if state.turn:
                 await self.say(f"[{name}] Ещё работаю. Дождись ответа или отправь /stop {name}.", claude=True)
-            elif not prompt:
-                await self.say("Для Claude пришли текст. Вложения принимает Codex.", claude=True)
+            elif msg.audio or msg.voice:
+                await self.say("Claude не понимает звук. Отправь запись в Codex или пришли задачу текстом.", claude=True)
+            elif not prompt and not attached:
+                await self.say("Пришли текст, фото или документ.", claude=True)
             else:
                 if name == "claude":
                     bound = self.claudes[name].window
@@ -631,10 +659,22 @@ class Panel:
                 if not tg.allowed_folder(state.cwd) or not state.cwd.is_dir():
                     await self.say("Папка агента недоступна. Проверь её на ПК.", claude=True)
                     return True
-                if tg.forwarded(msg):
-                    prompt = (await tg.user_input(self.bot, msg))[0]["text"]
+                blocks = []
+                if path := await tg.download(self.bot, msg):
+                    if isinstance(self.claudes[name], LiveClaude):
+                        prompt += tg.file_note(msg, path)
+                    elif block := claude_block(path):
+                        blocks.append(block)
+                    else:
+                        await self.say(f"[{name}] Пришли фото до 3,75 МБ, PDF или текст до 200 КБ. "
+                                       "Остальные файлы отправляй в Codex.", claude=True)
+                        return True
+                prompt = tg.quoted(msg, prompt) or "Посмотри вложение."
                 try:
-                    await self.claudes[name].start(prompt)
+                    if blocks:
+                        await self.claudes[name].start(prompt, blocks)
+                    else:
+                        await self.claudes[name].start(prompt)
                 except (OSError, ValueError, KeyError):
                     if name == "claude":
                         await self.say("Не удалось передать задачу в окно Claude. Проверь окно и нажми «claude» ещё раз.", claude=True)
@@ -642,7 +682,8 @@ class Panel:
                     await self.say(f"[{name}] Не удалось запустить Claude Code. Проверь установку на компьютере.", claude=True)
                 else:
                     if name == "claude":
-                        await self.say(f"Передал задачу в окно на ПК · {state.cwd.name}.", claude=True)
+                        hint = " Если Claude попросит доступ к файлу, подтверди на ПК." if path else ""
+                        await self.say(f"Передал задачу в окно на ПК · {state.cwd.name}.{hint}", claude=True)
                     else:
                         await self.say(f"[{name}] Начал задачу в {state.cwd.name}.", claude=True)
         else:
