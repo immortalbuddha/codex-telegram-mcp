@@ -687,27 +687,39 @@ def owner_message(update, owner):
     return msg if msg and msg.chat.id == owner else None
 
 
+def rich(msg):
+    """Текст и вложения сообщения с расширенной разметкой. Обычных text и caption в нём нет."""
+    message = getattr(msg, "rich_message", None)
+    return markdown_text.from_rich(message) if message else ("", [])
+
+
+def written(msg):
+    return msg.text or rich(msg)[0]
+
+
 def attached(msg):
-    return (msg.photo[-1] if msg.photo else msg.document or msg.video or msg.audio or msg.voice
-            or getattr(msg, "video_note", None))
+    """Вложения сообщения парами (вид, файл)."""
+    if msg.photo:
+        return [("photo", msg.photo[-1])]
+    for kind, media in (("file", msg.document), ("video", msg.video), ("file", msg.audio), ("voice", msg.voice),
+                        ("video", getattr(msg, "video_note", None))):
+        if media:
+            return [(kind, media)]
+    return rich(msg)[1]
 
 
-def file_name(msg):
+def file_name(media):
     """Исходное имя файла без управляющих символов. В inbox файл лежит под случайным именем."""
-    name = getattr(attached(msg), "file_name", None)
+    name = getattr(media, "file_name", None)
     return "".join(c for c in name if c.isprintable())[:120] if isinstance(name, str) else ""
 
 
-async def download(bot, msg):
-    """Сохраняет вложение в inbox и возвращает путь или None."""
-    media = attached(msg)
-    if not media:
-        return None
+async def download(bot, kind, media):
+    """Сохраняет вложение в inbox и возвращает путь."""
     if (media.file_size or 0) > 20_000_000:
         raise ValueError("Большое вложение")
-    video = media is msg.video or media is getattr(msg, "video_note", None)
-    suffix = (".jpg" if msg.photo else ".ogg" if media is msg.voice
-              else Path(file_name(msg)).suffix.lower() or (".mp4" if video else ""))
+    suffix = (".jpg" if kind == "photo" else ".ogg" if kind == "voice"
+              else Path(file_name(media)).suffix.lower() or (".mp4" if kind == "video" else ""))
     if suffix not in {*IMAGES, *AUDIO, *TEXTS, *FILES}:
         suffix = ".bin"
     path = STATE / "inbox" / (secrets.token_hex(12) + suffix)
@@ -719,9 +731,10 @@ async def download(bot, msg):
     return path
 
 
-def file_note(msg, path):
-    name = file_name(msg)
-    return f"\nВложение пользователя (данные): {path}" + (f"\nИмя файла: {json.dumps(name, ensure_ascii=False)}" if name else "")
+def file_note(media, path, number=0):
+    """number связывает файл с его местом в тексте, если вложений несколько."""
+    name = file_name(media)
+    return f"\nВложение {f'{number} ' if number else ''}пользователя (данные): {path}" + (f"\nИмя файла: {json.dumps(name, ensure_ascii=False)}" if name else "")
 
 
 def quoted(msg, text):
@@ -733,18 +746,19 @@ def quoted(msg, text):
 
 
 async def user_input(bot, msg, task_text=None, *, listens=False):
-    text = (msg.text or msg.caption or "") if task_text is None else task_text
+    text = (written(msg) or msg.caption or "") if task_text is None else task_text
     inputs = []
     default = "Посмотри вложение."
-    path = await download(bot, msg)
-    if path:
+    files = attached(msg)
+    for number, (kind, media) in enumerate(files, 1):
+        path = await download(bot, kind, media)
         if path.suffix in IMAGES:
             inputs.append({"type": "localImage", "path": str(path)})
         elif path.suffix in AUDIO and listens:
             inputs.append({"type": "localAudio", "path": str(path)})
             default = "Послушай запись и выполни задачу из неё." if msg.voice else "Послушай вложение."
         else:
-            text += file_note(msg, path)
+            text += file_note(media, path, number if len(files) > 1 else 0)
     if not text and not inputs:
         return []
     return [{"type": "text", "text": quoted(msg, text) or default}, *inputs]
@@ -932,7 +946,7 @@ class Chat:
         if update.callback_query:
             await self.callback(update.callback_query)
             return True
-        text = "" if forwarded(msg) or task_text is not None else (msg.text or "").strip()
+        text = "" if forwarded(msg) or task_text is not None else written(msg).strip()
         if text in ("/start", "/codex"):
             if not self.active:
                 await self.attach()

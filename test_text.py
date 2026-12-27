@@ -2,9 +2,12 @@ import re
 import unittest
 from pathlib import Path
 
+from aiogram.types import RichMessage
+
 import agent_icons
 import build_setup
 import install
+import markdown_text
 import telegram_bridge as tg
 
 
@@ -81,6 +84,63 @@ class MarkdownTests(unittest.TestCase):
         for source in ("**API_KEY**=hidden-value", "sk-**abcdefgh**ijklmnopqrst"):
             texts, found = styled(source)
             self.assertEqual((texts, found), (["[скрыто]"], []))
+
+
+def rich(*blocks):
+    return markdown_text.from_rich(RichMessage.model_validate({"blocks": blocks}))
+
+
+def par(text):
+    return {"type": "paragraph", "text": text}
+
+
+class RichTests(unittest.TestCase):
+    def test_inline_styles_links_and_buttons(self):
+        text, media = rich(par([
+            "Проверь ", {"type": "bold", "text": ["очень ", {"type": "italic", "text": "важный"}, " "]},
+            {"type": "code", "text": "run.py"}, " ", {"type": "url", "text": "сайт", "url": "https://example.org/"}, " ",
+            {"type": "url", "text": "https://t.me/", "url": "https://t.me/"}, " ",
+            {"type": "mathematical_expression", "expression": "x^2"}, " ",
+            {"type": "custom_emoji", "custom_emoji_id": "1", "alternative_text": "👍"}, " ",
+            {"type": "mention", "text": "@durov", "username": "durov"}, {"type": "anchor", "name": "a"}, " ",
+            {"type": "button", "button": {"text": "Открыть", "url": "https://t.me/a"}}]))
+        self.assertEqual(text, "Проверь **очень *важный*** `run.py` [сайт](https://example.org/) https://t.me/ $x^2$ 👍 "
+                               "@durov [Открыть](https://t.me/a)")
+        self.assertEqual(media, [])
+
+    def test_blocks_become_markdown(self):
+        text, _ = rich(
+            {"type": "heading", "text": "Итог", "size": 2},
+            {"type": "list", "items": [
+                {"label": "1.", "value": 1, "blocks": [par("Первый"), {"type": "list", "items": [
+                    {"label": "•", "blocks": [par("внутри")]}]}]},
+                {"label": "•", "has_checkbox": True, "is_checked": True, "blocks": [par("готово")]},
+                {"label": "•", "has_checkbox": True, "blocks": [par("нет")]}]},
+            {"type": "pre", "text": "a = '```'", "language": "python"},
+            {"type": "blockquote", "blocks": [par("раз"), par("два")], "credit": "Автор"},
+            {"type": "divider"},
+            {"type": "mathematical_expression", "expression": "E = mc^2"},
+            {"type": "details", "summary": "Ещё", "blocks": [par("скрыто")]},
+            {"type": "footer", "text": "подвал"})
+        self.assertEqual(text, "## Итог\n\n1. Первый\n   - внутри\n- [x] готово\n- [ ] нет\n\n"
+                               "````python\na = '```'\n````\n\n> раз\n>\n> два\n> — Автор\n\n---\n\n$$\nE = mc^2\n$$\n\n"
+                               "**Ещё**\n\nскрыто\n\nподвал")
+
+    def test_merged_cells_do_not_shift_columns(self):
+        def cell(text, **options):
+            return {"text": text, "align": "left", "valign": "top", **options}
+        text, _ = rich({"type": "table", "caption": "Цены", "cells": [
+            [cell("a", is_header=True), cell("b", is_header=True), cell("c", is_header=True)],
+            [cell("1", rowspan=2), cell("2|3", colspan=2)], [cell("4"), cell("5")], [cell("6")]]})
+        self.assertEqual(text, "Цены\n\n| a | b | c |\n|---|---|---|\n| 1 | 2\\|3 |  |\n|  | 4 | 5 |\n| 6 |  |  |")
+
+    def test_media_keep_place_and_are_limited(self):
+        photo = {"type": "photo", "caption": {"text": "Схема"}, "photo": [
+            {"file_id": size, "file_unique_id": size, "width": 1, "height": 1} for size in ("small", "big")]}
+        text, media = rich(par("До"), photo, {"type": "collage", "blocks": [photo] * 11})
+        self.assertTrue(text.startswith("До\n\n[Вложение 1 · фото]\nСхема"))
+        self.assertIn("[Вложение 12 · фото, бот не загрузил]", text)
+        self.assertEqual([(kind, file.file_id) for kind, file in media], [("photo", "big")] * 10)
 
 
 class PackageTests(unittest.TestCase):
