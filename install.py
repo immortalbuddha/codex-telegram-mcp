@@ -115,6 +115,33 @@ def server_config(data: bytes, root: Path, python=None) -> bytes:
     return updated.encode("utf-8")
 
 
+def connect_claude(home: Path, python: Path, script: Path) -> None:
+    """Добавляет в Claude Code инструмент отправки. Без Claude или при сбое остальная установка продолжается."""
+    exe = next((p for p in (home / "AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+                            home / ".local/bin/claude.exe") if p.is_file()), None)
+    if not exe:
+        return
+    args = ["-I", "-B", "-u", "-X", "utf8", str(script), "--send"]
+    try:
+        config = home / ".claude.json"
+        data = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+        server = data.get("mcpServers", {}).get("telegram_bot")
+        if server and server.get("command") == str(python) and server.get("args") == args:
+            return
+        if server:
+            if str(script) not in server.get("args", []):
+                print("В Claude Code уже есть другой сервер telegram_bot. Оставил его без изменений.")
+                return
+            subprocess.run([exe, "mcp", "remove", "--scope", "user", "telegram_bot"],
+                           stdout=subprocess.DEVNULL, check=True, timeout=60)
+        subprocess.run([exe, "mcp", "add", "--scope", "user", "telegram_bot", "--", str(python), *args],
+                       stdout=subprocess.DEVNULL, check=True, timeout=60)
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        print("Не удалось добавить отправку в Claude Code. Остальное установлено.")
+    else:
+        print("Claude Code теперь может писать в Telegram. Переоткрой его окна.")
+
+
 def install(home: Path, *, bundled=False) -> None:
     root = home / ".codex/telegram"
     config = root.parent / "config.toml"
@@ -164,6 +191,7 @@ def install(home: Path, *, bundled=False) -> None:
         stage.replace(path)
         if path.read_bytes() != new:
             raise OSError("Не удалось проверить обновление.")
+    connect_claude(home, python, root / "telegram_mcp.py")
 
 
 if __name__ == "__main__":

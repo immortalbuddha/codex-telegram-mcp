@@ -643,6 +643,56 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(start.await_args.args[0], r"^Что тут\?\nВложение пользователя \(данные\): .*\.jpg$")
         self.assertIn("подтверди на ПК", self.bot.send_message.await_args.args[1])
 
+    async def finish(self, answer, ok=True):
+        state = self.panel.states["second"]
+        state.start("t", 100)
+        await self.panel.event({"claude": "second", "turn": "t", "ok": ok, "answer": answer})
+        while self.panel.uploads:
+            await asyncio.wait(self.panel.uploads)
+
+    async def test_claude_sends_files_from_answer(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        (root / "plugin.elyx").write_bytes(b"PK")
+        (root / "setup.exe").write_bytes(b"MZ")
+        with patch.object(tg, "DESKTOP", root), patch.object(tg, "STATE", root / ".state"):
+            self.panel.add_claude("second", root)
+            self.panel.topics.agents["second"] = 77
+            lines = "[[telegram-file: setup.exe]]\n" + f"[[telegram-file: {root / 'plugin.elyx'}]]"
+            await self.finish("Собрал плагин.\n" + lines)
+            sent = self.bot.send_document.await_args
+            self.assertEqual((sent.args[0], sent.args[1].path, sent.kwargs["message_thread_id"]), (7, root / "plugin.elyx", 77))
+            answer, problem = [c.args[1] for c in self.bot.send_message.await_args_list[-2:]]
+            self.assertIn("Собрал плагин.", answer)
+            self.assertNotIn("telegram-file", answer)
+            self.assertIn("setup.exe. Формат .exe не разрешён", problem)
+            self.assertFalse(self.panel.busy())
+            self.bot.send_document.reset_mock()
+            await self.finish(lines, ok=False)  # Из сообщения об ошибке файлы не берём.
+            self.bot.send_document.assert_not_called()
+            await self.finish("[[telegram-file: plugin.elyx]]\n" * 7)
+            self.assertEqual(self.bot.send_document.await_count, 5)
+            self.assertIn("не больше 5", self.bot.send_message.await_args.args[1])
+
+    async def test_slow_upload_does_not_block_and_survives_failure(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        (root / "a.zip").write_bytes(b"PK")
+        gate = asyncio.Event()
+        async def send(*args, **kwargs):
+            await gate.wait()
+            raise TelegramNetworkError(method=Mock(), message="сбой")
+        self.bot.send_document.side_effect = send
+        with patch.object(tg, "DESKTOP", root), patch.object(tg, "STATE", root / ".state"):
+            self.panel.add_claude("second", root)
+            self.panel.states["second"].start("t", 100)
+            await asyncio.wait_for(self.panel.event({"claude": "second", "turn": "t", "ok": True,
+                                                     "answer": "[[telegram-file: a.zip]]"}), 2)
+            await asyncio.sleep(0)
+            self.assertTrue(self.panel.busy())
+            self.assertIn("Готово.", self.bot.send_message.await_args.args[1])
+            gate.set()
+            await asyncio.wait(self.panel.uploads)
+        self.assertIn("не подтвердил", self.bot.send_message.await_args.args[1])
+
     async def test_claude_stop_ignores_late_completion_and_keeps_codex_running(self):
         await self.panel.update(msg("/codex Другая задача"))
         await self.panel.update(msg("/agent second claude"))
