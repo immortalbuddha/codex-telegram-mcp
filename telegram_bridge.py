@@ -17,8 +17,8 @@ from urllib.parse import urlsplit
 import psutil
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramConflictError, TelegramNetworkError, TelegramRetryAfter
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, ReactionTypeEmoji
+from aiogram.exceptions import TelegramBadRequest, TelegramConflictError, TelegramNetworkError, TelegramRetryAfter
+from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputRichMessage, ReactionTypeEmoji
 from aiohttp import ClientConnectionError, ClientError, ClientSession, ClientTimeout
 from aiohttp.resolver import ThreadedResolver
 from aiohttp_socks import ProxyConnectionError, ProxyError as ProxyRefused, ProxyTimeoutError
@@ -204,6 +204,30 @@ def chunks(text, label="", limit=4000):
         yield from markdown_text.split(label + text, marks, limit)
 
 
+def rich_versions(text, label="", claude=None):
+    """Варианты rich-сообщения от лучшего к запасному. Пусто, если ответу хватит обычного."""
+    blocks, plain = markdown_text.to_rich(clean(text))
+    if not blocks or PRIVATE.search(plain):  # Такой текст целиком скроет chunks.
+        return
+    logo = [] if claude is None else [{"type": "custom_emoji", "alternative_text": agent_icons.ICONS["logo"][0],
+                                       "custom_emoji_id": agent_icons.icon_id("logo", claude)}, " "]
+    for icon in ([logo, []] if logo else [[]]):  # Без Premium у владельца бота значок могут не принять.
+        lead, first = [*icon, *([label] if label else [])], blocks[0]
+        if lead and first["type"] in ("paragraph", "heading"):
+            ready = [{**first, "text": [*lead, *first["text"]]}, *blocks[1:]]
+        else:
+            ready = [*([{"type": "paragraph", "text": lead}] if lead else []), *blocks]
+        yield InputRichMessage.model_validate({"blocks": ready})
+
+
+async def send_rich(bot, owner, text, label, claude):
+    """Возвращает None, если rich-сообщение не нужно или Telegram его не принял."""
+    for message in rich_versions(text, label, claude):
+        with suppress(TelegramBadRequest):
+            return await agent_icons.persist(lambda: agent_icons.post(bot.send_rich_message, owner, message),
+                                             claude is not None)
+
+
 def folders():
     # По одной папке в строке. Из Telegram список не меняется, папка с настройками бота в него не попадает.
     try:
@@ -311,8 +335,9 @@ async def deliver(bot, owner, text="", files=(), *, claude=None, label=""):
             paths.append(attachment(file))
         except FileError as exc:
             raise FileError(f"Файл {number}. {exc}" if len(files) > 1 else str(exc)) from None
-    ids = []
-    for part, entities in chunks(text, label):
+    sent = await send_rich(bot, owner, text, label, claude)
+    ids = [sent.message_id] if sent else []
+    for part, entities in () if sent else chunks(text, label):
         if claude is None:
             msg = await bot.send_message(owner, part, entities=entities or None, disable_web_page_preview=True, **agent_icons.place())
         else:
@@ -344,6 +369,13 @@ async def mcp_call(bot, params, label=""):
     if name == "send" and (args.get("text") or args.get("files")):
         return await deliver(bot, owner, args.get("text", ""), args.get("files", []), label=label)
     if name == "edit":
+        for message in rich_versions(args["text"]):
+            try:
+                await bot.edit_message_text(chat_id=owner, message_id=args["message_id"], rich_message=message)
+                return [args["message_id"]]
+            except TelegramBadRequest as exc:
+                if "not modified" in str(exc).lower():
+                    raise
         parts = list(chunks(args["text"], limit=4096))
         if len(parts) != 1:
             raise ValueError("Текст пустой или длиннее одного сообщения")

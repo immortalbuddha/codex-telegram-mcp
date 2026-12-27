@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock, patch
 
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.types import RichMessage
 
 import agents
@@ -279,7 +279,14 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_label_of_agent_and_formatting_in_answer(self):
         self.panel.add_claude("second", tg.DESKTOP)
         self.panel.states["second"].start("t", 100)
-        await self.panel.event({"claude": "second", "turn": "t", "ok": True, "answer": "```py\nx = 1\n```"})
+        answer = {"claude": "second", "turn": "t", "ok": True, "answer": "```py\nx = 1\n```"}
+        await self.panel.event(answer)
+        lead, code, summary = self.bot.send_rich_message.await_args.args[1].blocks
+        self.assertEqual((lead.text[-1], code.text, code.language), ("[second] ", "x = 1", "py"))
+        self.assertIn("Готово", summary.text[0])
+        self.panel.states["second"].start("t", 100)
+        self.bot.send_rich_message.side_effect = TelegramBadRequest(Mock(), "Bad Request")
+        await self.panel.event(answer)
         sent = self.bot.send_message.await_args
         self.assertTrue(sent.args[1].startswith("✨ [second] x = 1\n\nГотово"))
         self.assertEqual([e.type for e in sent.kwargs["entities"]], ["custom_emoji", "pre"])

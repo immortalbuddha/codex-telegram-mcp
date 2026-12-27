@@ -143,6 +143,59 @@ class RichTests(unittest.TestCase):
         self.assertEqual([(kind, file.file_id) for kind, file in media], [("photo", "big")] * 10)
 
 
+class RichAnswerTests(unittest.TestCase):
+    def back(self, source, **options):
+        """Собирает ответ и читает его обратно тем же кодом, что и входящие."""
+        message = next(tg.rich_versions(source, **options), None)
+        if message is None:
+            return None
+        data = message.model_dump(mode="json", exclude_none=True)
+        def label(blocks):  # Метки пунктов Telegram добавляет сам.
+            for block in blocks:
+                for item in block.get("items", []):
+                    item["label"] = f"{item['value']}." if "value" in item else "•"
+                    label(item["blocks"])
+                label(block.get("blocks", []))
+        label(data["blocks"])
+        return rich(*data["blocks"])[0]
+
+    def test_structure_survives_round_trip(self):
+        source = ("## Итог\n\n1. Первый **важный**\n   - внутри `a.py`\n2. Второй\n\n- [x] готово\n- [ ] нет\n\n"
+                  "| Имя | Цена |\n|---|---|\n| [сайт](https://example.org/) | ~~5~~ |\n\n```python\nif a:\n    b()\n```\n\n"
+                  "> цитата *тут*\n\n---\n\n$$\nE = mc^2\n$$\n\nКонец")
+        self.assertEqual(self.back(source), source)
+
+    def test_simple_text_stays_ordinary(self):
+        for text in ("Готово.", "**Готово**: `run.py`\nвторая строка", "src/*.py и $HOME, $PATH", "[INFO]: started", ""):
+            self.assertIsNone(self.back(text))
+
+    def test_code_names_html_and_local_links_are_not_markup(self):
+        self.assertEqual(self.back("- __init__.py и $HOME/$PATH\n- <tg-button>x</tg-button>\n- [a.py](E:/Code/a.py) [b](C:/x.py)"
+                                   "\n- ![фото](https://example.org/p.png)"),
+                         "- __init__.py и $HOME/$PATH\n- <tg-button>x</tg-button>\n- a.py b (C:/x.py)"
+                         "\n- [фото](https://example.org/p.png)")
+
+    def test_label_and_logo_lead_the_answer(self):
+        self.assertEqual(self.back("# Итог", label="[test] ", claude=True), "# ✨ [test] Итог")
+        self.assertEqual(self.back("- a", label="[test] "), "[test] \n\n- a")
+        self.assertEqual(len(list(tg.rich_versions("- a", claude=True))), 2)
+
+    def test_formula_styles_and_column_alignment(self):
+        blocks, _ = markdown_text.to_rich("\\[x^2\\]\n\n```math\ny\n```\n\n|a|b|\n|:-:|--:|\n|1||")
+        self.assertEqual([b.get("expression") for b in blocks], ["x^2", "y", None])
+        self.assertEqual([c["align"] for c in blocks[2]["cells"][1]], ["center", "right"])
+
+    def test_numbered_list_has_number_type(self):
+        # Без type Telegram принимает value, но показывает маркеры.
+        blocks, _ = markdown_text.to_rich("3. a\n4. b\n\n- c")
+        self.assertEqual([(i.get("value"), i.get("type")) for b in blocks for i in b["items"]], [(3, "1"), (4, "1"), (None, None)])
+
+    def test_secret_split_by_markup_is_not_sent_as_rich(self):
+        for source in ("- **API_KEY**=hidden-value", "|a|\n|---|\n|sk-**abcdefgh**ijklmnopqrst|"):
+            self.assertIsNone(self.back(source))
+        self.assertNotIn("hidden", self.back("- API_KEY=hidden-value"))
+
+
 class PackageTests(unittest.TestCase):
     def test_every_module_is_installed_and_bundled(self):
         local = {p.name for p in Path().glob("*.py") if not p.name.startswith("test_")} - {"install.py", "build_setup.py"}

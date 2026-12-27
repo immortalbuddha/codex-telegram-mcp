@@ -1,9 +1,10 @@
-"""Ответы агентов в Markdown как текст и разметка Telegram. Входящие rich-сообщения как Markdown для агентов."""
+"""Ответы агентов в Markdown как разметка или rich-сообщения Telegram. Входящие rich-сообщения как Markdown для агентов."""
 import re
 from urllib.parse import unquote, urlsplit
 
 from aiogram.types import MessageEntity
 from markdown_it import MarkdownIt
+from markdown_it.tree import SyntaxTreeNode
 
 from agent_icons import utf16
 
@@ -25,6 +26,10 @@ def literal(state, silent):
 PARSER = MarkdownIt("js-default").disable("reference")
 PARSER.inline.ruler.at("escape", literal)
 STYLES = {"strong": "bold", "em": "italic", "s": "strikethrough", "heading": "bold"}
+# С такими блоками ответ уходит как rich-сообщение. Для простого текста хватает обычного.
+STRUCTURE = {"heading", "table", "bullet_list", "ordered_list", "blockquote", "fence", "code_block", "hr"}
+FORMULA = re.compile(r"\s*(?:\$\$(.+)\$\$|\\\[(.+)\\\])\s*", re.S)
+CHECKBOX = re.compile(r"\[([ xX])\]\s+")
 MAX_MEDIA = 10  # В rich-сообщении бывает до 50 вложений. Остальные отмечаем в тексте, но не загружаем.
 WRAPS = {"bold": ("**", "**"), "italic": ("*", "*"), "strikethrough": ("~~", "~~"), "code": ("`", "`"),
          "marked": ("==", "=="), "spoiler": ("||", "||"), "underline": ("<u>", "</u>"),
@@ -33,6 +38,11 @@ WRAPS = {"bold": ("**", "**"), "italic": ("*", "*"), "strikethrough": ("~~", "~~
 MEDIA = {"photo": ("photo", "photo", "фото"), "video": ("video", "video", "видео"),
          "animation": ("animation", "video", "анимация"), "audio": ("audio", "file", "аудио"),
          "voice_note": ("voice_note", "voice", "голосовое"), "document": ("document", "file", "файл")}
+
+
+def web(href):
+    # Адрес без точки в имени узла Telegram не принимает. Пути к файлам остаются текстом.
+    return href.startswith(("http://", "https://")) and "." in urlsplit(href).netloc
 
 
 class Renderer:
@@ -137,8 +147,7 @@ class Renderer:
             self.mark(style, start)
 
     def href(self, start, href):
-        # Адрес без точки в имени узла Telegram не принимает. Пути к файлам остаются текстом.
-        if href.startswith(("http://", "https://")) and "." in urlsplit(href).netloc and self.quote is None:
+        if web(href) and self.quote is None:
             if start == len(self.text):
                 self.text += href
             self.mark("text_link", start, url=href)
@@ -172,6 +181,115 @@ def split(text, marks, limit):
         start = end
         while text.startswith("\n", start):
             start += 1
+
+
+class RichWriter:
+    """Собирает блоки rich-сообщения. Готовый Markdown в Telegram не передаём: там в ответе агента сработали бы
+    HTML, знаки доллара и загрузка картинок по ссылкам."""
+
+    def __init__(self, source):
+        tree = SyntaxTreeNode(PARSER.parse(source))
+        self.special = any(node.type in STRUCTURE for node in tree.walk())
+        self.plain = ""
+        self.blocks = self.many(tree.children)
+
+    def many(self, nodes):
+        return [self.block(node) for node in nodes]
+
+    def leaf(self, text):
+        self.plain += text
+        return text
+
+    def block(self, node):
+        self.plain += "\n"
+        kind = node.type
+        if kind == "heading":
+            return {"type": "heading", "size": int(node.tag[1]), "text": self.text(node)}
+        if kind == "fence" and node.info.strip() == "math":
+            return self.formula(node.content)
+        if kind in ("fence", "code_block"):
+            language = {"language": node.info.split()[0]} if node.info.split() else {}
+            return {"type": "pre", "text": self.leaf(node.content.rstrip("\n")), **language}
+        if kind == "hr":
+            return {"type": "divider"}
+        if kind == "blockquote":
+            return {"type": "blockquote", "blocks": self.many(node.children)}
+        if kind in ("bullet_list", "ordered_list"):
+            return {"type": "list", "items": [self.item(item) for item in node.children]}
+        if kind == "table":
+            rows = [row for part in node.children for row in part.children]
+            return {"type": "table", "is_bordered": True, "cells": [[self.cell(c) for c in row.children] for row in rows]}
+        if node.children and (found := FORMULA.fullmatch(node.children[0].content)):
+            self.special = True
+            return self.formula(found[1] or found[2])
+        return {"type": "paragraph", "text": self.text(node)}
+
+    def formula(self, source):
+        return {"type": "mathematical_expression", "expression": self.leaf(source.strip())}
+
+    def item(self, node):
+        item = {"blocks": self.many(node.children) or [{"type": "paragraph", "text": ""}]}
+        if node.info:
+            item.update(value=int(node.info), type="1")  # Без type Telegram покажет маркеры.
+        first = item["blocks"][0]
+        words = first.get("text")
+        if first["type"] == "paragraph" and words and isinstance(words[0], str) and (box := CHECKBOX.match(words[0])):
+            first["text"] = [words[0][box.end():], *words[1:]]
+            item["has_checkbox"] = True
+            if box[1] != " ":
+                item["is_checked"] = True
+        return item
+
+    def cell(self, node):
+        self.plain += "\n"
+        align = str(node.attrs.get("style", "")).rpartition(":")[2] or "left"
+        cell = {"align": align, "valign": "middle", "text": self.text(node)}
+        return {**cell, "is_header": True} if node.type == "th" else cell
+
+    def text(self, node):
+        return self.inline(node.children[0].children) if node.children else []
+
+    def inline(self, nodes, linked=False):
+        parts = []
+        for node in nodes:
+            start = len(self.plain)
+            if node.type in ("softbreak", "hardbreak"):
+                parts.append(self.leaf("\n"))
+            elif node.type == "code_inline":
+                parts.append({"type": "code", "text": self.leaf(node.content)})
+            elif node.type == "image":
+                text = [self.leaf(node.content)] if node.content else []
+                parts += text if linked else self.href(text, start, node.attrs["src"])
+            elif node.type == "link":
+                parts += self.href(self.inline(node.children, True), start, node.attrs["href"])
+            elif node.markup == "__":  # Имя __init__.py важнее редкой записи жирного текста.
+                parts += [self.leaf("__"), *self.inline(node.children, linked), self.leaf("__")]
+            elif node.type in ("strong", "em", "s"):
+                parts.append({"type": STYLES[node.type], "text": self.inline(node.children, linked)})
+            elif node.content:
+                parts.append(self.leaf(node.content))
+        # Соседние строки склеиваем, иначе флажок «[ ] » мог бы оказаться разрезан.
+        joined = []
+        for part in parts:
+            if isinstance(part, str) and joined and isinstance(joined[-1], str):
+                joined[-1] += part
+            else:
+                joined.append(part)
+        return joined
+
+    def href(self, text, start, href):
+        if web(href):
+            return [{"type": "url", "text": text or [self.leaf(href)], "url": href}]
+        target = unquote(href)
+        if not text or self.plain[start:] not in target:
+            return [*text, self.leaf(f" ({target})")]
+        return text
+
+
+def to_rich(source):
+    """Возвращает блоки rich-сообщения и их текст без разметки. Если хватит обычного сообщения, блоков нет."""
+    writer = RichWriter(re.sub(r"\r\n?", "\n", source))
+    return writer.blocks if writer.special else [], writer.plain
 
 
 class RichReader:
