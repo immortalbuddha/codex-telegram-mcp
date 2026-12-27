@@ -347,12 +347,23 @@ DESCRIPTIONS = {
     "edit": "Только по явной просьбе заменить текст сообщения бота в чате владельца. Возвращает номер сообщения.",
     "react": "Только по явной просьбе поставить реакцию в чате владельца. Возвращает номер сообщения.",
 }
+# Для окон Claude Code. Там сервер только отправляет, приём ведёт другая копия.
+CLAUDE_SEND = ("Отправить владельцу в Telegram текст или до пяти файлов. Вызывай, когда владелец просит прислать, "
+               "отправить или ответить в Telegram («в тг»), в том числе после окончания задачи. Возвращает номера сообщений.")
+CLAUDE_GUIDE = """Личный Telegram-бот владельца. Работает только на отправку владельцу.
+Если владелец просит ответить или прислать что-то в Telegram, например «как закончишь, дай ответ в тг», доведи задачу до конца и вызови send с итоговым ответом. Файлы передавай полным путём.
+Без просьбы владельца ничего не отправляй. Не отправляй секреты.
+На сообщения с пометкой [Telegram …] ответ уходит в Telegram сам, для них send не вызывай."""
 receiver = Receiver()
+
+
+def tools() -> dict[str, type[Arguments]]:
+    return {"send": Send} if receiver.state == "send" else MODELS
 
 
 @asynccontextmanager
 async def lifespan(_: Server) -> AsyncIterator[None]:
-    task = None if receiver.state == "inspect" else asyncio.create_task(receiver.run())
+    task = None if receiver.state in ("inspect", "send") else asyncio.create_task(receiver.run())
     try:
         yield
     finally:
@@ -367,11 +378,12 @@ app = Server("telegram_mcp", version="2.5.0", lifespan=lifespan)
 
 @app.list_tools()
 async def list_tools() -> list[types.Tool]:
-    return [types.Tool(name=name, description=DESCRIPTIONS[name], inputSchema=model.model_json_schema(),
+    return [types.Tool(name=name, description=CLAUDE_SEND if receiver.state == "send" else DESCRIPTIONS[name],
+                       inputSchema=model.model_json_schema(),
                        outputSchema=(Health if name == "status" else Receipt).model_json_schema(),
                        annotations=types.ToolAnnotations(readOnlyHint=name == "status", destructiveHint=name == "edit",
                                                          idempotentHint=name != "send", openWorldHint=name != "status"))
-            for name, model in MODELS.items()]
+            for name, model in tools().items()]
 
 
 def result(text: str, data: BaseModel | None = None) -> types.CallToolResult:
@@ -382,7 +394,7 @@ def result(text: str, data: BaseModel | None = None) -> types.CallToolResult:
 @app.call_tool(validate_input=False)
 async def invoke(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
     # Validate here so the SDK never echoes invalid input or private paths.
-    if name not in MODELS:
+    if name not in tools():
         return result("Неизвестный инструмент. Проверь tools/list.")
     try:
         args = MODELS[name].model_validate(arguments)
@@ -394,9 +406,11 @@ async def invoke(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         return result(health.detail, health)
     if receiver.state == "inspect":
         return result("В режиме проверки отправка отключена.")
+    # Окон Claude может быть несколько, поэтому подписываем папку проекта.
+    label = f"[Claude · {Path.cwd().name[:32]}] " if receiver.state == "send" else ""
     try:
         async with tg.telegram().context() as bot:
-            ids = await tg.mcp_call(bot, {"name": name, "arguments": args.model_dump()})
+            ids = await tg.mcp_call(bot, {"name": name, "arguments": args.model_dump()}, label)
         return result("Номера сообщений " + ", ".join(map(str, ids)), Receipt(message_ids=ids))
     except TelegramRetryAfter as exc:
         return result(f"Повтори через {exc.retry_after} с.")
@@ -420,6 +434,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--mcp", action="store_true", help="Run the Telegram receiver and MCP tools.")
     mode.add_argument("--inspect", action="store_true", help="Offline MCP tool inspection, no Telegram access.")
+    mode.add_argument("--send", action="store_true", help="Send-only MCP tool for Claude Code windows, no receiver.")
     mode.add_argument("--standalone", action="store_true", help="Run the receiver without MCP and without Codex.")
     options = parser.parse_args()
     logging.disable(logging.CRITICAL)
@@ -433,4 +448,6 @@ if __name__ == "__main__":
     else:
         if options.inspect:
             receiver.state = "inspect"
+        elif options.send:
+            receiver.state, app.instructions = "send", CLAUDE_GUIDE
         asyncio.run(main())

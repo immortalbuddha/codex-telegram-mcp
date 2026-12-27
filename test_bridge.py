@@ -597,6 +597,12 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 (root / name).write_text(text, "utf-8")
                 self.assertEqual(tg.attachment(name), root / name)
 
+    def test_file_lines_of_claude_answer(self):
+        text, files = tg.file_lines("Готово.\n[[telegram-file: C:\\Мои [1]\\a.elyx]]\n`[[telegram-file: \"b.zip\"]]`")
+        self.assertEqual((text, files), ("Готово.", ["C:\\Мои [1]\\a.elyx", "b.zip"]))
+        for text in ("```\n[[telegram-file: a.zip]]\n```", "Строка [[telegram-file: a.zip]] в тексте", " a\n"):
+            self.assertEqual(tg.file_lines(text), (text, []))
+
     async def test_lock(self):
         with patch.object(tg, "owner_id", return_value=7), patch.object(tg, "claude_active", return_value=True), patch.object(tg, "telegram") as connect:
             await tg.run()

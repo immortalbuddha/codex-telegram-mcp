@@ -1,3 +1,4 @@
+import json
 import tempfile
 import sys
 import secrets
@@ -27,6 +28,30 @@ class FirstInstallTests(unittest.TestCase):
         self.assertEqual(config["mcp_servers"]["telegram"]["command"], sys.executable)
         self.assertEqual((root / "bot.dat").read_bytes(), b"already paired")
         self.assertTrue((root / "agent_icons.py").exists())
+
+    def test_claude_gets_send_tool_once(self):
+        home, python, script = Path(tempfile.mkdtemp()), Path("python.exe"), Path("telegram_mcp.py")
+        with patch.object(install.subprocess, "run") as run, patch("builtins.print"):
+            install.connect_claude(home, python, script)
+            run.assert_not_called()  # Claude Code не установлен.
+            exe = home / ".local/bin/claude.exe"
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            install.connect_claude(home, python, script)
+            command = run.call_args.args[0]
+            self.assertEqual(command[:6], [exe, "mcp", "add", "--scope", "user", "telegram_bot"])
+            self.assertEqual(command[-1], "--send")
+            def config(path, args):
+                (home / ".claude.json").write_text(json.dumps(
+                    {"mcpServers": {"telegram": {}, "telegram_bot": {"command": path, "args": args}}}), "utf-8")
+                run.reset_mock()
+                install.connect_claude(home, python, script)
+                return [c.args[0][2] for c in run.call_args_list]
+            self.assertEqual(config("python.exe", command[8:]), [])
+            self.assertEqual(config("old.exe", command[8:]), ["remove", "add"])
+            self.assertEqual(config("node", ["чужой.js"]), [])
+            run.side_effect = OSError
+            self.assertEqual(config("old.exe", command[8:]), ["remove"])
 
     def test_repeat_after_interrupted_update(self):
         home = Path(tempfile.mkdtemp())

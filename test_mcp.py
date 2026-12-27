@@ -268,6 +268,20 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.set_message_reaction.await_args.args, (7, 15))
 
 
+    async def test_send_only_mode_for_claude_window(self):
+        with patch.object(server.tg, "telegram") as connect, patch.object(server.receiver, "state", "send"):
+            bot = connect.return_value.context.return_value.__aenter__.return_value
+            bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=15))
+            self.assertEqual([t.name for t in await server.list_tools()], ["send"])
+            self.assertFalse((await server.invoke("send", {"text": "Готово"})).isError)
+            self.assertEqual(bot.send_message.await_args.args, (7, f"[Claude · {Path.cwd().name[:32]}] Готово"))
+            for name in ("edit", "react", "status"):
+                self.assertTrue((await server.invoke(name, {})).isError)
+            with patch.object(server.Receiver, "run") as run:
+                async with server.lifespan(server.app):
+                    pass
+            run.assert_not_called()
+
     async def test_refused_file_names_reason_and_sends_nothing(self):
         with patch.object(server.tg, "telegram") as connect, patch.object(server.tg, "DESKTOP", Path.cwd()):
             bot = connect.return_value.context.return_value.__aenter__.return_value
@@ -314,6 +328,15 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(install.server_config(updated, root), updated)
             self.assertIn(b"telegram_mcp.py", updated)
             self.assertEqual(src.split(b"[mcp_servers.local]")[1], updated.split(b"[mcp_servers.local]")[1])
+
+    async def test_send_only_stdio(self):
+        params = StdioServerParameters(command=sys.executable,
+            args=["-I", "-B", "-X", "utf8", "telegram_mcp.py", "--send"])
+        async with asyncio.timeout(30), stdio_client(params) as streams, ClientSession(*streams) as client:
+            start = await client.initialize()
+            tools = (await client.list_tools()).tools
+        self.assertIn("дай ответ в тг", start.instructions)
+        self.assertEqual([t.name for t in tools], ["send"])
 
     async def test_stdio(self):
         params = StdioServerParameters(command=sys.executable,

@@ -58,6 +58,11 @@ PRIVATE = re.compile(rf"(?i)(?:{KEYS}|"
 QUOTED = re.compile(rf"(?i)(?:{KEYS}|"
                     r"\b(?:\w*token|\w*password|\w*secret|\w*api_?key|authorization)[\"']?\]?\s*(?::\s*\w+\s*)?"
                     r"[:=]+>?\s*[\"'`][^\"'`\s]{6,})")
+# Claude пишет такую строку в ответе, а файл отправляет бот.
+FILE_LINE = re.compile(r"\s*`?\[\[telegram-file:\s*(.+?)\s*\]\]`?\s*")
+FILE_HINT = ("Если владелец просит прислать файл, добавь в конец итогового ответа отдельную строку "
+             "[[telegram-file: полный путь]], по одной на файл, не больше пяти. Файлы отправит бот. "
+             "Без просьбы владельца таких строк не пиши.")
 
 
 def local_bot():
@@ -276,6 +281,20 @@ def attachment(path):
     return p
 
 
+def file_lines(text):
+    """Отделяет от ответа Claude строки с файлами. Примеры внутри блоков кода остаются текстом."""
+    kept, files, code = [], [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            code = not code
+        found = None if code else FILE_LINE.fullmatch(line)
+        if found:
+            files.append(found[1].strip("\"'"))
+        else:
+            kept.append(line)
+    return ("\n".join(kept).strip(), files) if files else (text, files)
+
+
 async def upload(bot, owner, path):
     ext, file, place = path.suffix.lower(), FSInputFile(path), agent_icons.place()
     if ext == ".mp4":
@@ -319,11 +338,11 @@ TOOLS = [
 ]
 
 
-async def mcp_call(bot, params):
+async def mcp_call(bot, params, label=""):
     owner = owner_id()
     name, args = params["name"], params.get("arguments", {})
     if name == "send" and (args.get("text") or args.get("files")):
-        return await deliver(bot, owner, args.get("text", ""), args.get("files", []))
+        return await deliver(bot, owner, args.get("text", ""), args.get("files", []), label=label)
     if name == "edit":
         parts = list(chunks(args["text"], limit=4096))
         if len(parts) != 1:
