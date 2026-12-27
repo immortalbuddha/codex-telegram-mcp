@@ -552,12 +552,50 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_file(self):
         with patch.object(tg, "DESKTOP", Path.cwd()):
-            for path in ["../desktop.ini", "telegram_bridge.py", "../Demo/.env", sys.executable]:
+            for path in ["../desktop.ini", ".gitignore", "../Demo/.env", sys.executable]:
                 with self.assertRaises((ValueError, OSError)):
                     tg.attachment(path)
             with patch.object(tg, "owner_id", return_value=7):
                 await tg.mcp_call(self.bot, {"name": "send", "arguments": {"files": ["README.md"], "chat_id": 666}})
                 self.assertEqual(self.bot.send_document.await_args.args[0], 7)
+
+    def test_file_formats_and_reasons(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        (root / ".git").mkdir()
+        def check(name, data=b"PK"):
+            (root / name).write_bytes(data)
+            return tg.attachment(name)
+        with patch.object(tg, "DESKTOP", root), patch.object(tg, "STATE", root / ".state"):
+            for name in ("plugin.elyx", "A.ZIP", "data.json", "song.m4a", "main.py", "app.ts"):
+                self.assertEqual(check(name), root / name)
+            for name, reason in (("setup.exe", "Формат .exe не разрешён"), ("LICENSE", "без расширения"),
+                                 (".git/a.txt", "скрытых"), ("CLAUDE.md", "для агентов"), ("my_token.zip", "по имени")):
+                with self.assertRaisesRegex(tg.FileError, reason):
+                    check(name)
+            with self.assertRaisesRegex(tg.FileError, "не найден"):
+                tg.attachment("missing.zip")
+            with self.assertRaisesRegex(tg.FileError, "Папка не разрешена"):
+                tg.attachment(sys.executable)
+            with (root / "big.zip").open("wb") as file:
+                file.truncate(50_000_001)
+            with self.assertRaisesRegex(tg.FileError, "50 МБ"):
+                tg.attachment("big.zip")
+
+    def test_secrets_in_code_and_json(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        value = "abcdef" * 4
+        with patch.object(tg, "DESKTOP", root), patch.object(tg, "STATE", root / ".state"):
+            for name, text in (("a.json", f'{{"access_token": "{value}"}}'), ("a.py", f"API_KEY = '{value}'"),
+                               ("a.ts", f'const token: string = "{value}"'), ("a.php", f"['password' => '{value}']"),
+                               ("a.js", f"x = 'sk-{value}'"), ("a.yaml", f"password: {value}"), ("a.txt", f"token={value}")):
+                for encoding in ("utf-8", "utf-16"):
+                    (root / name).write_text(text, encoding)
+                    with self.subTest(name, encoding=encoding), self.assertRaisesRegex(tg.FileError, "похожая на пароль") as error:
+                        tg.attachment(name)
+                    self.assertNotIn(value, str(error.exception))
+            for name, text in (("ok.py", "token = read()\ndef f(token: str): ..."), ("ok.json", '{"max_tokens": 100}')):
+                (root / name).write_text(text, "utf-8")
+                self.assertEqual(tg.attachment(name), root / name)
 
     async def test_lock(self):
         with patch.object(tg, "owner_id", return_value=7), patch.object(tg, "claude_active", return_value=True), patch.object(tg, "telegram") as connect:

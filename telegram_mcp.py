@@ -402,8 +402,10 @@ async def invoke(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         return result(f"Повтори через {exc.retry_after} с.")
     except TelegramNetworkError:
         return result("Нет ответа от Telegram. Проверь чат перед повторной отправкой.")
+    except tg.FileError as exc:
+        return result(f"Ничего не отправлено. {exc}")
     except (OSError, ValueError, KeyError):
-        return result("Проверь длину текста, настройки владельца, путь, формат и размер файла. Файл должен лежать в разрешённой папке.")
+        return result("Проверь длину текста, настройки владельца и доступ к файлу.")
     except Exception:
         return result("Telegram не подтвердил операцию. Проверь доступ к боту и номер сообщения.")
 

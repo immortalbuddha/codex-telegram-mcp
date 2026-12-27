@@ -268,6 +268,17 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.set_message_reaction.await_args.args, (7, 15))
 
 
+    async def test_refused_file_names_reason_and_sends_nothing(self):
+        with patch.object(server.tg, "telegram") as connect, patch.object(server.tg, "DESKTOP", Path.cwd()):
+            bot = connect.return_value.context.return_value.__aenter__.return_value
+            bot.send_message = AsyncMock()
+            result = await server.invoke("send", {"text": "a", "files": ["README.md", "LICENSE"]})
+            self.assertTrue(result.isError)
+            self.assertIn("Файл 2. Файлы без расширения", result.content[0].text)
+            self.assertNotIn("LICENSE", result.content[0].text)
+            bot.send_message.assert_not_called()
+
+
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
     def test_install_panel_backs_up_live_modules_and_repeats(self):
         home = Path(tempfile.mkdtemp(prefix="mcp-install-"))
